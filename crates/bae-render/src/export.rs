@@ -108,6 +108,42 @@ fn export_wav(
 /// previous one is mapped and the one before is copied out.
 pub const READBACK_DEPTH: usize = 3;
 
+/// GPU compute block-compression mode for QuickTime HAP exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HapGpuMode {
+    /// DXT1 / BC1 RGB (`Hap1`, 8 bytes/block).
+    Dxt1,
+    /// DXT5 / BC3 RGBA (`Hap5`, 16 bytes/block).
+    Dxt5,
+    /// Scaled YCoCg-DXT5 (`HapY`, 16 bytes/block).
+    YCoCgDxt5,
+    /// Scaled YCoCg-DXT5 + BC4 Alpha (`HapM`, 24 bytes/block).
+    YCoCgDxt5Alpha,
+}
+
+impl HapGpuMode {
+    fn mode_id(self) -> u32 {
+        match self {
+            Self::Dxt1 => 0,
+            Self::Dxt5 => 1,
+            Self::YCoCgDxt5 => 2,
+            Self::YCoCgDxt5Alpha => 3,
+        }
+    }
+
+    fn bytes_per_block(self) -> u32 {
+        match self {
+            Self::Dxt1 => 8,
+            Self::Dxt5 | Self::YCoCgDxt5 => 16,
+            Self::YCoCgDxt5Alpha => 24,
+        }
+    }
+
+    fn byte_len(self, width: u32, height: u32) -> usize {
+        width.div_ceil(4) as usize * height.div_ceil(4) as usize * self.bytes_per_block() as usize
+    }
+}
+
 /// Pixel layout of read-back frames (rows tightly packed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadbackFormat {
@@ -119,13 +155,15 @@ pub enum ReadbackFormat {
     Rgba16Float,
     /// Float RGBA (EXR float, 32-bpc work buffers).
     Rgba32Float,
+    /// GPU-compressed HAP texture blocks (DXT1 / DXT5 / YCoCg-DXT5 / BC4).
+    Hap(HapGpuMode),
 }
 
 impl ReadbackFormat {
     /// The render target format of the output pass.
     pub fn texture_format(self) -> wgpu::TextureFormat {
         match self {
-            ReadbackFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) => wgpu::TextureFormat::Rgba8Unorm,
             ReadbackFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
             ReadbackFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             ReadbackFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
@@ -135,7 +173,7 @@ impl ReadbackFormat {
     /// Bytes per pixel.
     pub fn bytes_per_pixel(self) -> u32 {
         match self {
-            ReadbackFormat::Rgba8 | ReadbackFormat::Bgra8 => 4,
+            ReadbackFormat::Rgba8 | ReadbackFormat::Bgra8 | ReadbackFormat::Hap(_) => 4,
             ReadbackFormat::Rgba16Float => 8,
             ReadbackFormat::Rgba32Float => 16,
         }
@@ -147,6 +185,149 @@ impl ReadbackFormat {
             self,
             ReadbackFormat::Rgba16Float | ReadbackFormat::Rgba32Float
         )
+    }
+}
+
+/// Lazily initialized GPU compute pipeline compressing `target.texture` (`Rgba8Unorm`)
+/// into tightly packed HAP texture blocks.
+struct HapGpuEncoder {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    params: Option<[u32; 8]>,
+    output: Option<(wgpu::Buffer, u64)>,
+}
+
+impl HapGpuEncoder {
+    fn new(gpu: &GpuContext) -> Self {
+        let device = gpu.device();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bae-render.export.hap"),
+            source: wgpu::ShaderSource::Wgsl(crate::packed::wgsl!("gpu/hap_encode.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bae-render.export.hap"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bae-render.export.hap"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bae-render.export.hap"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("cs_hap_encode"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bae-render.export.hap.params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            layout,
+            uniform,
+            params: None,
+            output: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        gpu: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::TextureView,
+        size: [u32; 2],
+        mode: HapGpuMode,
+    ) -> (&wgpu::Buffer, u64) {
+        let device = gpu.device();
+        let [w, h] = size;
+        let bx = w.div_ceil(4);
+        let by = h.div_ceil(4);
+        let plane1_u32_offset = bx * by * 4;
+        let words = [w, h, bx, by, mode.mode_id(), plane1_u32_offset, 0, 0];
+        if self.params != Some(words) {
+            let mut bytes = [0u8; 32];
+            for (i, word) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            gpu.queue().write_buffer(&self.uniform, 0, &bytes);
+            self.params = Some(words);
+        }
+        let byte_len = mode.byte_len(w, h) as u64;
+        if !self.output.as_ref().is_some_and(|(_, sz)| *sz == byte_len) {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bae-render.export.hap.blocks"),
+                size: byte_len.max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.output = Some((buffer, byte_len));
+        }
+        let (out_buf, _) = self.output.as_ref().expect("just ensured");
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bae-render.export.hap"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(input),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bae-render.export.hap"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(bx.div_ceil(8), by.div_ceil(8), 1);
+        drop(pass);
+        (out_buf, byte_len)
     }
 }
 
@@ -213,6 +394,19 @@ impl std::fmt::Debug for MappedFrame {
 impl MappedFrame {
     #[cfg(feature = "media")]
     fn write_to(self, encoder: &mut dyn bae_media::Encoder) -> Result<Duration, RenderError> {
+        if matches!(self.format, ReadbackFormat::Hap(_)) {
+            let frame = self.into_frame()?;
+            let elapsed = frame.copy;
+            if !encoder
+                .push_compressed_frame(frame.data)
+                .map_err(media_error)?
+            {
+                return Err(RenderError::Other(
+                    "HAP encoder rejected GPU-compressed texture blocks".into(),
+                ));
+            }
+            return Ok(elapsed);
+        }
         #[cfg(target_os = "macos")]
         {
             let staging = self.staging.as_ref().expect("present until consumed");
@@ -246,14 +440,18 @@ impl MappedFrame {
     pub fn into_frame(mut self) -> Result<ReadFrame, RenderError> {
         let staging = self.staging.take().expect("present until consumed");
         let started = Instant::now();
-        let unpadded = (self.width * self.format.bytes_per_pixel()) as usize;
-        let padded = self.padded_bytes_per_row as usize;
-        let rows = self.height as usize;
         let data = staging
             .buffer
             .get_mapped_range(..)
             .map_err(|e| GpuError::Map(e.to_string()))
             .map(|view| {
+                if let ReadbackFormat::Hap(mode) = self.format {
+                    let len = mode.byte_len(self.width, self.height);
+                    return view[..len].to_vec();
+                }
+                let unpadded = (self.width * self.format.bytes_per_pixel()) as usize;
+                let padded = self.padded_bytes_per_row as usize;
+                let rows = self.height as usize;
                 let mut data = Vec::with_capacity(unpadded * rows);
                 if padded == unpadded {
                     data.extend_from_slice(&view[..unpadded * rows]);
@@ -360,6 +558,8 @@ pub struct ExportReadback {
     resampler: Option<Resampler>,
     /// [`Self::set_output_color`].
     color: Option<OutputColor>,
+    /// Lazy GPU compute compressor for HAP exports.
+    hap: Option<HapGpuEncoder>,
 }
 
 /// Frames converted from the buffers' colour space to the output's.
@@ -459,6 +659,7 @@ impl ExportReadback {
             crop: [0; 4],
             resampler: None,
             color: None,
+            hap: None,
         }
     }
 
@@ -537,7 +738,9 @@ impl ExportReadback {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: format.texture_format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -560,8 +763,13 @@ impl ExportReadback {
             self.params = Some(params);
         }
 
-        let padded = padded_bytes_per_row(w * format.bytes_per_pixel());
-        let size = u64::from(padded) * u64::from(h);
+        let (padded, size) = match format {
+            ReadbackFormat::Hap(mode) => (0, mode.byte_len(w, h) as u64),
+            _ => {
+                let padded = padded_bytes_per_row(w * format.bytes_per_pixel());
+                (padded, u64::from(padded) * u64::from(h))
+            }
+        };
         self.free.extend(self.recycled.try_iter());
         let staging = match self.free.iter().position(|s| s.size == size) {
             Some(i) => self.free.swap_remove(i),
@@ -604,27 +812,36 @@ impl ExportReadback {
             format.texture_format(),
             &self.uniform,
         );
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging.buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(h),
+        if let ReadbackFormat::Hap(mode) = format {
+            let hap = self
+                .hap
+                .get_or_insert_with(|| HapGpuEncoder::new(&self.gpu));
+            let (blocks_buf, byte_len) =
+                hap.record(&self.gpu, &mut encoder, &target.view, [w, h], mode);
+            encoder.copy_buffer_to_buffer(blocks_buf, 0, &staging.buffer, 0, byte_len);
+        } else {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
                 },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let submission = self.gpu.queue().submit([encoder.finish()]);
         crate::testing::refuse_output_memory();
         if faults.any() {
@@ -632,6 +849,7 @@ impl ExportReadback {
             self.target = None;
             self.params = None;
             self.resampler = None;
+            self.hap = None;
             if let Some(color) = &mut self.color {
                 color.target = None;
             }
@@ -940,6 +1158,14 @@ pub enum ExportFormat {
     /// Apple Animation in a QuickTime container (AE's "Lossless" output
     /// modules; every platform).
     QuickTimeAnimation,
+    /// Vidvox HAP (`Hap1`, DXT1 RGB) in a QuickTime container (GPU compute).
+    QuickTimeHap,
+    /// Vidvox HAP Alpha (`Hap5`, DXT5 RGBA) in a QuickTime container (GPU compute).
+    QuickTimeHapAlpha,
+    /// Vidvox HAP Q (`HapY`, Scaled YCoCg-DXT5 RGB) in a QuickTime container (GPU compute).
+    QuickTimeHapQ,
+    /// Vidvox HAP Q Alpha (`HapM`, YCoCg-DXT5 + BC4 Alpha) in a QuickTime container (GPU compute).
+    QuickTimeHapQAlpha,
 }
 
 /// The quality JPEG files are written with when none is given.
@@ -948,7 +1174,7 @@ const JPEG_QUALITY: u8 = 90;
 
 impl ExportFormat {
     /// Names accepted by [`Self::parse`] (`bae render --format`).
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 21] = [
         "png",
         "tiff",
         "jpeg",
@@ -965,6 +1191,10 @@ impl ExportFormat {
         "prores4444",
         "prores4444-xq",
         "mov-animation",
+        "hap",
+        "hap-alpha",
+        "hap-q",
+        "hap-q-alpha",
         "wav",
     ];
 
@@ -988,6 +1218,10 @@ impl ExportFormat {
             "prores4444" => Self::ProRes4444,
             "prores4444-xq" => Self::ProRes4444Xq,
             "mov-animation" => Self::QuickTimeAnimation,
+            "hap" => Self::QuickTimeHap,
+            "hap-alpha" => Self::QuickTimeHapAlpha,
+            "hap-q" => Self::QuickTimeHapQ,
+            "hap-q-alpha" => Self::QuickTimeHapQAlpha,
             _ => return None,
         })
     }
@@ -1018,6 +1252,10 @@ impl ExportFormat {
             Self::ProRes4444 => "prores4444",
             Self::ProRes4444Xq => "prores4444-xq",
             Self::QuickTimeAnimation => "mov-animation",
+            Self::QuickTimeHap => "hap",
+            Self::QuickTimeHapAlpha => "hap-alpha",
+            Self::QuickTimeHapQ => "hap-q",
+            Self::QuickTimeHapQAlpha => "hap-q-alpha",
         }
     }
 
@@ -1039,8 +1277,23 @@ impl ExportFormat {
             | Self::ProRes4444Xq
             | Self::QuickTimeH264
             | Self::QuickTimeHevc
-            | Self::QuickTimeAnimation => "mov",
+            | Self::QuickTimeAnimation
+            | Self::QuickTimeHap
+            | Self::QuickTimeHapAlpha
+            | Self::QuickTimeHapQ
+            | Self::QuickTimeHapQAlpha => "mov",
         }
+    }
+
+    /// Whether the format is one of the QuickTime HAP codecs.
+    pub fn is_hap(self) -> bool {
+        matches!(
+            self,
+            Self::QuickTimeHap
+                | Self::QuickTimeHapAlpha
+                | Self::QuickTimeHapQ
+                | Self::QuickTimeHapQAlpha
+        )
     }
 
     /// Whether the output can carry alpha (the output module offers RGB +
@@ -1061,7 +1314,9 @@ impl ExportFormat {
             | Self::ProResProxy
             | Self::ProResLt
             | Self::ProRes422
-            | Self::ProRes => false,
+            | Self::ProRes
+            | Self::QuickTimeHap
+            | Self::QuickTimeHapQ => false,
             _ => true,
         }
     }
@@ -1082,7 +1337,9 @@ impl ExportFormat {
     /// BAE writes these movies itself, not the system: their sound is always PCM. (macOS has a
     /// ProRes encoder.)
     pub fn only_pcm(self) -> bool {
-        self == Self::QuickTimeAnimation || self.is_prores() && !cfg!(target_os = "macos")
+        self == Self::QuickTimeAnimation
+            || self.is_hap()
+            || self.is_prores() && !cfg!(target_os = "macos")
     }
 
     /// The output module writes a QuickTime container.
@@ -1105,6 +1362,7 @@ impl ExportFormat {
             Self::Tiff | Self::Targa => "none",
             Self::Jpeg => "90",
             Self::Exr => "zip",
+            f if f.is_hap() => "snappy",
             _ => "default",
         }
     }
@@ -1706,6 +1964,10 @@ fn encode_settings(
         ExportFormat::ProRes4444 => VideoCodec::ProRes(ProResProfile::P4444),
         ExportFormat::ProRes4444Xq => VideoCodec::ProRes(ProResProfile::P4444Xq),
         ExportFormat::QuickTimeAnimation => VideoCodec::Animation,
+        ExportFormat::QuickTimeHap => VideoCodec::Hap(bae_media::HapProfile::Hap),
+        ExportFormat::QuickTimeHapAlpha => VideoCodec::Hap(bae_media::HapProfile::HapAlpha),
+        ExportFormat::QuickTimeHapQ => VideoCodec::Hap(bae_media::HapProfile::HapQ),
+        ExportFormat::QuickTimeHapQAlpha => VideoCodec::Hap(bae_media::HapProfile::HapQAlpha),
     };
     let mut encode = EncodeSettings::new(path, codec, size[0], size[1], rate);
     encode.hardware_prores = settings.hardware_prores;
@@ -1723,9 +1985,26 @@ fn encode_settings(
                     )?),
                 };
         }
+        (f, Some(level)) if f.is_hap() => {
+            encode.hap_compression = match level {
+                "none" => bae_media::HapCompression::None,
+                "snappy" | "default" => bae_media::HapCompression::default(),
+                s => {
+                    let num = s
+                        .strip_prefix("snappy-")
+                        .or_else(|| s.strip_prefix("snappy:"))
+                        .and_then(|n| n.parse::<u8>().ok())
+                        .filter(|n| (1..=64).contains(n));
+                    match num {
+                        Some(chunks) => bae_media::HapCompression::Snappy { chunks },
+                        None => return Err(bad("hap (none | snappy | snappy-1..64)")),
+                    }
+                }
+            };
+        }
         (format, Some(_)) if !format.is_image() => {
             return Err(RenderError::Other(
-                "compression applies to png, tiff, jpeg, tga and exr".into(),
+                "compression applies to png, tiff, jpeg, tga, exr and hap".into(),
             ));
         }
         _ => {}
@@ -1905,6 +2184,8 @@ impl Sink {
             };
             if audio.is_some() {
                 let format = settings.audio;
+                // Animation, HAP (and non-macOS ProRes) movies are written without a
+                // platform encoder: their sound is always PCM.
                 let pcm = (settings.pcm_audio && settings.format.is_quicktime())
                     || settings.format.only_pcm();
                 let codec = if pcm {
@@ -1931,9 +2212,17 @@ impl Sink {
             let encoder = encoders.create(&encode).map_err(media_error)?;
             let no_constant_bit_rate =
                 encode.constant_bit_rate && !encoder.settings().constant_bit_rate;
-            let format = encoder
-                .input_format()
-                .map_or(ReadbackFormat::Rgba8, |(format, _)| readback(format));
+            let format = match encode.codec {
+                bae_media::VideoCodec::Hap(profile) => ReadbackFormat::Hap(match profile {
+                    bae_media::HapProfile::Hap => HapGpuMode::Dxt1,
+                    bae_media::HapProfile::HapAlpha => HapGpuMode::Dxt5,
+                    bae_media::HapProfile::HapQ => HapGpuMode::YCoCgDxt5,
+                    bae_media::HapProfile::HapQAlpha => HapGpuMode::YCoCgDxt5Alpha,
+                }),
+                _ => encoder
+                    .input_format()
+                    .map_or(ReadbackFormat::Rgba8, |(format, _)| readback(format)),
+            };
             let segments = settings
                 .segment_bytes
                 .filter(|_| !settings.format.is_image() && audio.is_none())
@@ -2151,7 +2440,7 @@ impl Sink {
 impl From<ReadbackFormat> for bae_media::PixelFormat {
     fn from(value: ReadbackFormat) -> Self {
         match value {
-            ReadbackFormat::Rgba8 => Self::Rgba8,
+            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) => Self::Rgba8,
             ReadbackFormat::Bgra8 => Self::Bgra8,
             ReadbackFormat::Rgba16Float => Self::Rgba16Float,
             ReadbackFormat::Rgba32Float => Self::Rgba32Float,
