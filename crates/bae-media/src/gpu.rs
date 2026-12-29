@@ -327,6 +327,31 @@ fn decode_ycocg_texel(w0: u32, w1: u32, w2: u32, w3: u32, local_idx: u32) -> vec
     return clamp(round(rgb), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0;
 }
 
+fn decode_dxv_ycocg_texel(p: vec2<u32>, has_alpha: bool) -> vec4<f32> {
+    let block_idx = (p.y / 4u) * params.blocks_x + (p.x / 4u);
+    let local_idx = (p.y & 3u) * 4u + (p.x & 3u);
+    var y = 0.0;
+    var a = 1.0;
+    if (has_alpha) {
+        let b0 = block_idx * 4u;
+        y = f32(decode_bc4_texel(blocks[b0], blocks[b0 + 1u], local_idx));
+        a = f32(decode_bc4_texel(blocks[b0 + 2u], blocks[b0 + 3u], local_idx)) / 255.0;
+    } else {
+        let b0 = block_idx * 2u;
+        y = f32(decode_bc4_texel(blocks[b0], blocks[b0 + 1u], local_idx));
+    }
+    let cx = p.x / 2u;
+    let cy = p.y / 2u;
+    let cblocks_x = params.blocks_x / 2u;
+    let cblock_idx = (cy / 4u) * cblocks_x + (cx / 4u);
+    let clocal_idx = (cy & 3u) * 4u + (cx & 3u);
+    let bc = params.plane1_u32_offset + cblock_idx * 4u;
+    let co = f32(decode_bc4_texel(blocks[bc], blocks[bc + 1u], clocal_idx)) - 128.0;
+    let cg = f32(decode_bc4_texel(blocks[bc + 2u], blocks[bc + 3u], clocal_idx)) - 128.0;
+    let rgb = clamp(round(vec3<f32>(y + co - cg, y + cg, y - co - cg)), vec3<f32>(0.0), vec3<f32>(255.0)) / 255.0;
+    return vec4<f32>(rgb, a);
+}
+
 fn sample_hap(p: vec2<u32>) -> vec4<f32> {
     let block_idx = (p.y / 4u) * params.blocks_x + (p.x / 4u);
     let local_idx = (p.y & 3u) * 4u + (p.x & 3u);
@@ -357,6 +382,14 @@ fn sample_hap(p: vec2<u32>) -> vec4<f32> {
             let rgb = decode_ycocg_texel(blocks[b0], blocks[b0 + 1u], blocks[b0 + 2u], blocks[b0 + 3u], local_idx);
             let a = f32(decode_bc4_texel(blocks[b1], blocks[b1 + 1u], local_idx)) / 255.0;
             return vec4<f32>(rgb, a);
+        }
+        case 5u: {
+            // DXV3 YCG6: Plane 0 BC4 Y + Plane 1 4:2:0 BC5 [Co, Cg]
+            return decode_dxv_ycocg_texel(p, false);
+        }
+        case 6u: {
+            // DXV3 YG10: Plane 0 BC5 [Y, Alpha] + Plane 1 4:2:0 BC5 [Co, Cg]
+            return decode_dxv_ycocg_texel(p, true);
         }
         default: {
             // HapA: BC4 alpha-only (8 bytes = 2 u32 per block)
@@ -410,7 +443,7 @@ fn decode_hap(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 ";
 
-/// HAP block layout selector for [`MediaGpu::upload_hap`].
+/// HAP / DXV3 block layout selector for [`MediaGpu::upload_hap`] / [`MediaGpu::upload_dxv`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum HapGpuCodec {
@@ -419,17 +452,32 @@ pub(crate) enum HapGpuCodec {
     HapY = 2,
     HapM = 3,
     HapA = 4,
+    DxvYcg6 = 5,
+    DxvYg10 = 6,
 }
 
 impl HapGpuCodec {
     pub(crate) fn block_bytes(self, width: u32, height: u32) -> Option<usize> {
         let total_blocks = (width.div_ceil(4) as usize).checked_mul(height.div_ceil(4) as usize)?;
-        let per_block = match self {
-            Self::Hap1 | Self::HapA => 8,
-            Self::Hap5 | Self::HapY => 16,
-            Self::HapM => 24,
-        };
-        total_blocks.checked_mul(per_block)
+        match self {
+            Self::Hap1 | Self::HapA => total_blocks.checked_mul(8),
+            Self::Hap5 | Self::HapY => total_blocks.checked_mul(16),
+            Self::HapM => total_blocks.checked_mul(24),
+            Self::DxvYcg6 => {
+                let cblocks =
+                    (width.div_ceil(8) as usize).checked_mul(height.div_ceil(8) as usize)?;
+                total_blocks
+                    .checked_mul(8)?
+                    .checked_add(cblocks.checked_mul(16)?)
+            }
+            Self::DxvYg10 => {
+                let cblocks =
+                    (width.div_ceil(8) as usize).checked_mul(height.div_ceil(8) as usize)?;
+                total_blocks
+                    .checked_mul(16)?
+                    .checked_add(cblocks.checked_mul(16)?)
+            }
+        }
     }
 }
 
@@ -1236,11 +1284,108 @@ impl MediaGpu {
             });
             cpass.set_pipeline(&hap.pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);
-            cpass.dispatch_workgroups(
-                video.width.div_ceil(d * 8),
-                video.height.div_ceil(d * 8),
-                1,
-            );
+            cpass.dispatch_workgroups(video.width.div_ceil(d * 8), video.height.div_ceil(d * 8), 1);
+            Ok(())
+        })?;
+        Ok(GpuFrame {
+            channels: None,
+            ink: None,
+            part: None,
+            texture,
+            alpha,
+            color: video.color.clone(),
+            pixel_aspect: orientation.aspect(video.pixel_aspect),
+        })
+    }
+
+    /// Uploads and decodes a DXV3 compressed texture frame (`DXT1`, `DXT5`, `YCG6`, `YG10`)
+    /// using the shared block-decode compute pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_dxv(
+        &self,
+        pixels: Pixels,
+        bytes: usize,
+        profile: crate::export::DxvProfile,
+        video: &crate::VideoInfo,
+        orientation: Orientation,
+        request: &FrameRequest,
+    ) -> Result<GpuFrame, MediaError> {
+        let _timed = timing::Timed::new(Stage::Convert);
+        let (cw, ch) = profile.coded_size(video.width, video.height);
+        let codec = match profile {
+            crate::export::DxvProfile::Normal => HapGpuCodec::Hap1,
+            crate::export::DxvProfile::NormalAlpha => HapGpuCodec::Hap5,
+            crate::export::DxvProfile::High => HapGpuCodec::DxvYcg6,
+            crate::export::DxvProfile::HighAlpha => HapGpuCodec::DxvYg10,
+        };
+        let expected = profile.compressed_frame_bytes(video.width, video.height);
+        if bytes != expected || !bytes.is_multiple_of(4) {
+            return Err(MediaError::Unsupported(format!(
+                "{bytes} bytes for a {}×{} (coded {cw}×{ch}) {profile:?} DXV3 frame (expected {expected})",
+                video.width, video.height
+            )));
+        }
+        let source_alpha = request.alpha_override.unwrap_or(video.alpha);
+        let (pass, alpha) = AlphaPass::new(request, source_alpha);
+        let d = downscale_of(request);
+        let shown = orientation.size(video.width, video.height);
+        let texture = self.create_frame_texture(shown.0.div_ceil(d), shown.1.div_ceil(d))?;
+        let blocks_x = cw / 4;
+        let blocks_y = ch / 4;
+        let plane1_u32_offset = match codec {
+            HapGpuCodec::DxvYcg6 => blocks_x * blocks_y * 2,
+            HapGpuCodec::DxvYg10 => blocks_x * blocks_y * 4,
+            _ => 0,
+        };
+        let params = HapParams {
+            alpha_op: pass.op as u32,
+            codec: codec as u32,
+            downscale: d,
+            invert: pass.invert,
+            width: video.width,
+            height: video.height,
+            blocks_x,
+            plane1_u32_offset,
+            orientation: orientation.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            matte: pass.matte,
+        };
+        let device = self.ctx.device();
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bae.media.dxv.params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let dst_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hap = self.hap_pipeline();
+        pixels.upload_storage(self, bytes as u64, |encoder, storage| {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bae.media.dxv"),
+                layout: &hap.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: storage.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&dst_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bae.media.dxv"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&hap.pipeline);
+            cpass.set_bind_group(0, &bind_group, &[]);
+            cpass.dispatch_workgroups(video.width.div_ceil(d * 8), video.height.div_ceil(d * 8), 1);
             Ok(())
         })?;
         Ok(GpuFrame {

@@ -239,7 +239,10 @@ impl ClipTrimmer for MediaClipTrimmer {
         let quicktime_codec = match codec {
             Some(c) => matches!(
                 c,
-                VideoCodec::ProRes(_) | VideoCodec::Animation | VideoCodec::Hap(_)
+                VideoCodec::ProRes(_)
+                    | VideoCodec::Animation
+                    | VideoCodec::Hap(_)
+                    | VideoCodec::Dxv(_)
             ),
             None => cfg!(target_vendor = "apple"),
         };
@@ -304,6 +307,14 @@ fn parse_codec(name: &str) -> Result<VideoCodec, String> {
         "hap_alpha" | "hap-alpha" => VideoCodec::Hap(bae_media::HapProfile::HapAlpha),
         "hap_q" | "hap-q" => VideoCodec::Hap(bae_media::HapProfile::HapQ),
         "hap_q_alpha" | "hap-q-alpha" => VideoCodec::Hap(bae_media::HapProfile::HapQAlpha),
+        "dxv" | "dxv3" => VideoCodec::Dxv(bae_media::DxvProfile::Normal),
+        "dxv_alpha" | "dxv-alpha" | "dxv3_alpha" | "dxv3-alpha" => {
+            VideoCodec::Dxv(bae_media::DxvProfile::NormalAlpha)
+        }
+        "dxv_hq" | "dxv-hq" | "dxv3_hq" | "dxv3-hq" => VideoCodec::Dxv(bae_media::DxvProfile::High),
+        "dxv_hq_alpha" | "dxv-hq-alpha" | "dxv3_hq_alpha" | "dxv3-hq-alpha" => {
+            VideoCodec::Dxv(bae_media::DxvProfile::HighAlpha)
+        }
         other => return Err(format!("unknown codec {other}")),
     })
 }

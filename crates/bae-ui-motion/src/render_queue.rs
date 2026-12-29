@@ -69,6 +69,10 @@ pub const FORMATS: &[ExportFormat] = &[
     ExportFormat::QuickTimeHapAlpha,
     ExportFormat::QuickTimeHapQ,
     ExportFormat::QuickTimeHapQAlpha,
+    ExportFormat::QuickTimeDxvNormal,
+    ExportFormat::QuickTimeDxvNormalAlpha,
+    ExportFormat::QuickTimeDxvHigh,
+    ExportFormat::QuickTimeDxvHighAlpha,
     ExportFormat::Wav,
 ];
 
@@ -146,8 +150,8 @@ pub(crate) const PROXY_USES: [(ProxyUse, &str); 4] = [
 type OmSettings = (ExportFormat, Channels, f64);
 
 /// AE 26's Output Module templates in its menu order and what BAE writes for
-/// them (`None`: greyed, a format BAE does not write), plus BAE's HAP presets.
-const OM_TEMPLATES: [(&str, Option<OmSettings>); 16] = [
+/// them (`None`: greyed, a format BAE does not write), plus BAE's HAP and DXV3 presets.
+const OM_TEMPLATES: [(&str, Option<OmSettings>); 20] = [
     ("Multi-Machine Sequence", None),
     (
         "TIFF Sequence with Alpha",
@@ -242,6 +246,38 @@ const OM_TEMPLATES: [(&str, Option<OmSettings>); 16] = [
         "HAP Q Alpha",
         Some((
             ExportFormat::QuickTimeHapQAlpha,
+            Channels::RgbAlpha,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "DXV3 Normal",
+        Some((
+            ExportFormat::QuickTimeDxvNormal,
+            Channels::Rgb,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "DXV3 Normal Alpha",
+        Some((
+            ExportFormat::QuickTimeDxvNormalAlpha,
+            Channels::RgbAlpha,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "DXV3 High Quality",
+        Some((
+            ExportFormat::QuickTimeDxvHigh,
+            Channels::Rgb,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "DXV3 High Quality Alpha",
+        Some((
+            ExportFormat::QuickTimeDxvHighAlpha,
             Channels::RgbAlpha,
             DEFAULT_BIT_RATE_MBPS,
         )),
@@ -430,11 +466,12 @@ pub fn format_available(format: ExportFormat) -> bool {
     if let Some(codec) = mf_codec(format) {
         return bae_media::media_foundation::encoder_available(codec);
     }
-    // Animation and HAP movies are written by BAE itself on every platform, ProRes where
-    // the system has no encoder.
+    // Animation, HAP and DXV3 movies are written by BAE itself on every platform, ProRes
+    // where the system has no encoder.
     format == ExportFormat::Wav
         || format == ExportFormat::QuickTimeAnimation
         || format.is_hap()
+        || format.is_dxv()
         || format.is_prores()
         || format.is_image()
         || cfg!(target_os = "macos")
@@ -562,7 +599,9 @@ pub fn default_channels(format: ExportFormat) -> Channels {
         ExportFormat::ProRes4444
         | ExportFormat::ProRes4444Xq
         | ExportFormat::QuickTimeHapAlpha
-        | ExportFormat::QuickTimeHapQAlpha => Channels::RgbAlpha,
+        | ExportFormat::QuickTimeHapQAlpha
+        | ExportFormat::QuickTimeDxvNormalAlpha
+        | ExportFormat::QuickTimeDxvHighAlpha => Channels::RgbAlpha,
         _ => Channels::Rgb,
     }
 }
@@ -1926,7 +1965,7 @@ fn export_settings(
                 .filter(|c| EXR_COMPRESSIONS.iter().any(|(_, n)| n == c))
                 .unwrap_or_else(|| DEFAULT_EXR_COMPRESSION.into()),
         ),
-        f if f.is_hap() => job.compression.clone(),
+        f if f.is_hap() || f.is_dxv() => job.compression.clone(),
         _ => None,
     };
     if job.format.is_image() {
@@ -4277,6 +4316,10 @@ pub(crate) fn format_label(format: ExportFormat) -> &'static str {
         ExportFormat::QuickTimeHapAlpha => "QuickTime (HAP Alpha)",
         ExportFormat::QuickTimeHapQ => "QuickTime (HAP Q)",
         ExportFormat::QuickTimeHapQAlpha => "QuickTime (HAP Q Alpha)",
+        ExportFormat::QuickTimeDxvNormal => "QuickTime (DXV3 Normal)",
+        ExportFormat::QuickTimeDxvNormalAlpha => "QuickTime (DXV3 Normal Alpha)",
+        ExportFormat::QuickTimeDxvHigh => "QuickTime (DXV3 High Quality)",
+        ExportFormat::QuickTimeDxvHighAlpha => "QuickTime (DXV3 High Quality Alpha)",
     }
 }
 
@@ -4457,6 +4500,28 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     ("HAP Q", "HAP Q"),
     ("HAP Q Alpha", "HAP Q Alpha"),
     ("HAP Settings", "HAP 设置"),
+    ("QuickTime (DXV3 Normal)", "QuickTime (DXV3 标准质量)"),
+    (
+        "QuickTime (DXV3 Normal Alpha)",
+        "QuickTime (DXV3 标准质量 + Alpha)",
+    ),
+    ("QuickTime (DXV3 High Quality)", "QuickTime (DXV3 高质量)"),
+    (
+        "QuickTime (DXV3 High Quality Alpha)",
+        "QuickTime (DXV3 高质量 + Alpha)",
+    ),
+    ("DXV3 Normal", "DXV3 标准质量"),
+    ("DXV3 Normal Alpha", "DXV3 标准质量 + Alpha"),
+    ("DXV3 High Quality", "DXV3 高质量"),
+    ("DXV3 High Quality Alpha", "DXV3 高质量 + Alpha"),
+    ("DXV3 Normal Quality", "DXV3 标准质量"),
+    (
+        "DXV3 Normal Quality with Alpha",
+        "DXV3 标准质量（含 Alpha）",
+    ),
+    ("DXV3 High Quality with Alpha", "DXV3 高质量（含 Alpha）"),
+    ("DXV3 Settings", "DXV3 设置"),
+    ("Compressed", "压缩"),
     ("Snappy", "Snappy"),
     ("Chunks:", "分块数:"),
     ("GPU Compute", "GPU 计算"),
@@ -5857,6 +5922,7 @@ mod tests {
                 f == ExportFormat::Wav
                     || f == ExportFormat::QuickTimeAnimation
                     || f.is_hap()
+                    || f.is_dxv()
                     || f.is_prores()
                     || f.is_image()
                     || cfg!(target_os = "macos"),

@@ -144,6 +144,63 @@ impl HapGpuMode {
     }
 }
 
+/// GPU compute block-compression mode for QuickTime DXV3 exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DxvGpuMode {
+    /// Normal Quality, No Alpha (`DXT1`, coded 16×16).
+    Normal,
+    /// Normal Quality with Alpha (`DXT5` premultiplied, coded 16×16).
+    NormalAlpha,
+    /// High Quality, No Alpha (`YCG6`, coded 16×8).
+    High,
+    /// High Quality with Alpha (`YG10`, coded 16×8).
+    HighAlpha,
+}
+
+impl DxvGpuMode {
+    fn mode_id(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::NormalAlpha => 1,
+            Self::High => 2,
+            Self::HighAlpha => 3,
+        }
+    }
+
+    fn coded_size(self, width: u32, height: u32) -> (u32, u32) {
+        let cw = (width.div_ceil(16) * 16).max(16);
+        let ch = match self {
+            Self::Normal | Self::NormalAlpha => (height.div_ceil(16) * 16).max(16),
+            Self::High | Self::HighAlpha => (height.div_ceil(8) * 8).max(8),
+        };
+        (cw, ch)
+    }
+
+    fn plane1_u32_offset(self, width: u32, height: u32) -> u32 {
+        let (cw, ch) = self.coded_size(width, height);
+        let blocks = (cw / 4) * (ch / 4);
+        match self {
+            Self::Normal | Self::NormalAlpha => 0,
+            Self::High => blocks * 2,
+            Self::HighAlpha => blocks * 4,
+        }
+    }
+
+    fn byte_len(self, width: u32, height: u32) -> usize {
+        let (cw, ch) = self.coded_size(width, height);
+        let blocks = (cw / 4) as usize * (ch / 4) as usize;
+        let p0 = match self {
+            Self::Normal | Self::High => blocks * 8,
+            Self::NormalAlpha | Self::HighAlpha => blocks * 16,
+        };
+        let p1 = match self {
+            Self::Normal | Self::NormalAlpha => 0,
+            Self::High | Self::HighAlpha => (cw / 8) as usize * (ch / 8) as usize * 16,
+        };
+        p0 + p1
+    }
+}
+
 /// Pixel layout of read-back frames (rows tightly packed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReadbackFormat {
@@ -157,13 +214,17 @@ pub enum ReadbackFormat {
     Rgba32Float,
     /// GPU-compressed HAP texture blocks (DXT1 / DXT5 / YCoCg-DXT5 / BC4).
     Hap(HapGpuMode),
+    /// GPU-compressed DXV3 texture blocks (DXT1 / DXT5 / YCG6 / YG10).
+    Dxv(DxvGpuMode),
 }
 
 impl ReadbackFormat {
     /// The render target format of the output pass.
     pub fn texture_format(self) -> wgpu::TextureFormat {
         match self {
-            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) => wgpu::TextureFormat::Rgba8Unorm,
+            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) | ReadbackFormat::Dxv(_) => {
+                wgpu::TextureFormat::Rgba8Unorm
+            }
             ReadbackFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
             ReadbackFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             ReadbackFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
@@ -173,7 +234,10 @@ impl ReadbackFormat {
     /// Bytes per pixel.
     pub fn bytes_per_pixel(self) -> u32 {
         match self {
-            ReadbackFormat::Rgba8 | ReadbackFormat::Bgra8 | ReadbackFormat::Hap(_) => 4,
+            ReadbackFormat::Rgba8
+            | ReadbackFormat::Bgra8
+            | ReadbackFormat::Hap(_)
+            | ReadbackFormat::Dxv(_) => 4,
             ReadbackFormat::Rgba16Float => 8,
             ReadbackFormat::Rgba32Float => 16,
         }
@@ -331,6 +395,150 @@ impl HapGpuEncoder {
     }
 }
 
+/// Lazily initialized GPU compute pipeline compressing `target.texture` (`Rgba8Unorm`)
+/// into tightly packed DXV3 texture blocks.
+struct DxvGpuEncoder {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    params: Option<[u32; 8]>,
+    output: Option<(wgpu::Buffer, u64)>,
+}
+
+impl DxvGpuEncoder {
+    fn new(gpu: &GpuContext) -> Self {
+        let device = gpu.device();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bae-render.export.dxv"),
+            source: wgpu::ShaderSource::Wgsl(crate::packed::wgsl!("gpu/dxv_encode.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bae-render.export.dxv"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bae-render.export.dxv"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("bae-render.export.dxv"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("cs_dxv_encode"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bae-render.export.dxv.params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            layout,
+            uniform,
+            params: None,
+            output: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        gpu: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::TextureView,
+        size: [u32; 2],
+        mode: DxvGpuMode,
+    ) -> (&wgpu::Buffer, u64) {
+        let device = gpu.device();
+        let [w, h] = size;
+        let (cw, ch) = mode.coded_size(w, h);
+        let bx = cw / 4;
+        let by = ch / 4;
+        let plane1_u32_offset = mode.plane1_u32_offset(w, h);
+        let words = [w, h, bx, by, mode.mode_id(), plane1_u32_offset, 0, 0];
+        if self.params != Some(words) {
+            let mut bytes = [0u8; 32];
+            for (i, word) in words.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            gpu.queue().write_buffer(&self.uniform, 0, &bytes);
+            self.params = Some(words);
+        }
+        let byte_len = mode.byte_len(w, h) as u64;
+        if !self.output.as_ref().is_some_and(|(_, sz)| *sz == byte_len) {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bae-render.export.dxv.blocks"),
+                size: byte_len.max(16),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.output = Some((buffer, byte_len));
+        }
+        let (out_buf, _) = self.output.as_ref().expect("just ensured");
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bae-render.export.dxv"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(input),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("bae-render.export.dxv"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(bx.div_ceil(8), by.div_ceil(8), 1);
+        drop(pass);
+        (out_buf, byte_len)
+    }
+}
+
 /// A frame read back by [`ExportReadback`].
 #[derive(Debug)]
 pub struct ReadFrame {
@@ -394,7 +602,7 @@ impl std::fmt::Debug for MappedFrame {
 impl MappedFrame {
     #[cfg(feature = "media")]
     fn write_to(self, encoder: &mut dyn bae_media::Encoder) -> Result<Duration, RenderError> {
-        if matches!(self.format, ReadbackFormat::Hap(_)) {
+        if matches!(self.format, ReadbackFormat::Hap(_) | ReadbackFormat::Dxv(_)) {
             let frame = self.into_frame()?;
             let elapsed = frame.copy;
             if !encoder
@@ -402,7 +610,7 @@ impl MappedFrame {
                 .map_err(media_error)?
             {
                 return Err(RenderError::Other(
-                    "HAP encoder rejected GPU-compressed texture blocks".into(),
+                    "encoder rejected GPU-compressed texture blocks".into(),
                 ));
             }
             return Ok(elapsed);
@@ -446,6 +654,10 @@ impl MappedFrame {
             .map_err(|e| GpuError::Map(e.to_string()))
             .map(|view| {
                 if let ReadbackFormat::Hap(mode) = self.format {
+                    let len = mode.byte_len(self.width, self.height);
+                    return view[..len].to_vec();
+                }
+                if let ReadbackFormat::Dxv(mode) = self.format {
                     let len = mode.byte_len(self.width, self.height);
                     return view[..len].to_vec();
                 }
@@ -560,6 +772,8 @@ pub struct ExportReadback {
     color: Option<OutputColor>,
     /// Lazy GPU compute compressor for HAP exports.
     hap: Option<HapGpuEncoder>,
+    /// Lazy GPU compute compressor for DXV3 exports.
+    dxv: Option<DxvGpuEncoder>,
 }
 
 /// Frames converted from the buffers' colour space to the output's.
@@ -660,6 +874,7 @@ impl ExportReadback {
             resampler: None,
             color: None,
             hap: None,
+            dxv: None,
         }
     }
 
@@ -765,6 +980,7 @@ impl ExportReadback {
 
         let (padded, size) = match format {
             ReadbackFormat::Hap(mode) => (0, mode.byte_len(w, h) as u64),
+            ReadbackFormat::Dxv(mode) => (0, mode.byte_len(w, h) as u64),
             _ => {
                 let padded = padded_bytes_per_row(w * format.bytes_per_pixel());
                 (padded, u64::from(padded) * u64::from(h))
@@ -819,6 +1035,13 @@ impl ExportReadback {
             let (blocks_buf, byte_len) =
                 hap.record(&self.gpu, &mut encoder, &target.view, [w, h], mode);
             encoder.copy_buffer_to_buffer(blocks_buf, 0, &staging.buffer, 0, byte_len);
+        } else if let ReadbackFormat::Dxv(mode) = format {
+            let dxv = self
+                .dxv
+                .get_or_insert_with(|| DxvGpuEncoder::new(&self.gpu));
+            let (blocks_buf, byte_len) =
+                dxv.record(&self.gpu, &mut encoder, &target.view, [w, h], mode);
+            encoder.copy_buffer_to_buffer(blocks_buf, 0, &staging.buffer, 0, byte_len);
         } else {
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
@@ -850,6 +1073,7 @@ impl ExportReadback {
             self.params = None;
             self.resampler = None;
             self.hap = None;
+            self.dxv = None;
             if let Some(color) = &mut self.color {
                 color.target = None;
             }
@@ -1166,6 +1390,14 @@ pub enum ExportFormat {
     QuickTimeHapQ,
     /// Vidvox HAP Q Alpha (`HapM`, YCoCg-DXT5 + BC4 Alpha) in a QuickTime container (GPU compute).
     QuickTimeHapQAlpha,
+    /// Resolume DXV3 Normal Quality (`DXT1`, RGB) in a QuickTime container (GPU compute).
+    QuickTimeDxvNormal,
+    /// Resolume DXV3 Normal Quality with Alpha (`DXT5`, premultiplied RGBA) in a QuickTime container (GPU compute).
+    QuickTimeDxvNormalAlpha,
+    /// Resolume DXV3 High Quality (`YCG6`, RGB) in a QuickTime container (GPU compute).
+    QuickTimeDxvHigh,
+    /// Resolume DXV3 High Quality with Alpha (`YG10`, straight RGBA) in a QuickTime container (GPU compute).
+    QuickTimeDxvHighAlpha,
 }
 
 /// The quality JPEG files are written with when none is given.
@@ -1174,7 +1406,7 @@ const JPEG_QUALITY: u8 = 90;
 
 impl ExportFormat {
     /// Names accepted by [`Self::parse`] (`bae render --format`).
-    pub const NAMES: [&'static str; 21] = [
+    pub const NAMES: [&'static str; 25] = [
         "png",
         "tiff",
         "jpeg",
@@ -1195,6 +1427,10 @@ impl ExportFormat {
         "hap-alpha",
         "hap-q",
         "hap-q-alpha",
+        "dxv",
+        "dxv-alpha",
+        "dxv-hq",
+        "dxv-hq-alpha",
         "wav",
     ];
 
@@ -1222,6 +1458,10 @@ impl ExportFormat {
             "hap-alpha" => Self::QuickTimeHapAlpha,
             "hap-q" => Self::QuickTimeHapQ,
             "hap-q-alpha" => Self::QuickTimeHapQAlpha,
+            "dxv" | "dxv3" => Self::QuickTimeDxvNormal,
+            "dxv-alpha" | "dxv3-alpha" => Self::QuickTimeDxvNormalAlpha,
+            "dxv-hq" | "dxv3-hq" => Self::QuickTimeDxvHigh,
+            "dxv-hq-alpha" | "dxv3-hq-alpha" => Self::QuickTimeDxvHighAlpha,
             _ => return None,
         })
     }
@@ -1256,6 +1496,10 @@ impl ExportFormat {
             Self::QuickTimeHapAlpha => "hap-alpha",
             Self::QuickTimeHapQ => "hap-q",
             Self::QuickTimeHapQAlpha => "hap-q-alpha",
+            Self::QuickTimeDxvNormal => "dxv",
+            Self::QuickTimeDxvNormalAlpha => "dxv-alpha",
+            Self::QuickTimeDxvHigh => "dxv-hq",
+            Self::QuickTimeDxvHighAlpha => "dxv-hq-alpha",
         }
     }
 
@@ -1281,7 +1525,11 @@ impl ExportFormat {
             | Self::QuickTimeHap
             | Self::QuickTimeHapAlpha
             | Self::QuickTimeHapQ
-            | Self::QuickTimeHapQAlpha => "mov",
+            | Self::QuickTimeHapQAlpha
+            | Self::QuickTimeDxvNormal
+            | Self::QuickTimeDxvNormalAlpha
+            | Self::QuickTimeDxvHigh
+            | Self::QuickTimeDxvHighAlpha => "mov",
         }
     }
 
@@ -1293,6 +1541,17 @@ impl ExportFormat {
                 | Self::QuickTimeHapAlpha
                 | Self::QuickTimeHapQ
                 | Self::QuickTimeHapQAlpha
+        )
+    }
+
+    /// Whether the format is one of the QuickTime DXV3 codecs.
+    pub fn is_dxv(self) -> bool {
+        matches!(
+            self,
+            Self::QuickTimeDxvNormal
+                | Self::QuickTimeDxvNormalAlpha
+                | Self::QuickTimeDxvHigh
+                | Self::QuickTimeDxvHighAlpha
         )
     }
 
@@ -1316,7 +1575,9 @@ impl ExportFormat {
             | Self::ProRes422
             | Self::ProRes
             | Self::QuickTimeHap
-            | Self::QuickTimeHapQ => false,
+            | Self::QuickTimeHapQ
+            | Self::QuickTimeDxvNormal
+            | Self::QuickTimeDxvHigh => false,
             _ => true,
         }
     }
@@ -1339,6 +1600,7 @@ impl ExportFormat {
     pub fn only_pcm(self) -> bool {
         self == Self::QuickTimeAnimation
             || self.is_hap()
+            || self.is_dxv()
             || self.is_prores() && !cfg!(target_os = "macos")
     }
 
@@ -1363,6 +1625,7 @@ impl ExportFormat {
             Self::Jpeg => "90",
             Self::Exr => "zip",
             f if f.is_hap() => "snappy",
+            f if f.is_dxv() => "compressed",
             _ => "default",
         }
     }
@@ -1968,6 +2231,12 @@ fn encode_settings(
         ExportFormat::QuickTimeHapAlpha => VideoCodec::Hap(bae_media::HapProfile::HapAlpha),
         ExportFormat::QuickTimeHapQ => VideoCodec::Hap(bae_media::HapProfile::HapQ),
         ExportFormat::QuickTimeHapQAlpha => VideoCodec::Hap(bae_media::HapProfile::HapQAlpha),
+        ExportFormat::QuickTimeDxvNormal => VideoCodec::Dxv(bae_media::DxvProfile::Normal),
+        ExportFormat::QuickTimeDxvNormalAlpha => {
+            VideoCodec::Dxv(bae_media::DxvProfile::NormalAlpha)
+        }
+        ExportFormat::QuickTimeDxvHigh => VideoCodec::Dxv(bae_media::DxvProfile::High),
+        ExportFormat::QuickTimeDxvHighAlpha => VideoCodec::Dxv(bae_media::DxvProfile::HighAlpha),
     };
     let mut encode = EncodeSettings::new(path, codec, size[0], size[1], rate);
     encode.hardware_prores = settings.hardware_prores;
@@ -2002,9 +2271,16 @@ fn encode_settings(
                 }
             };
         }
+        (f, Some(level)) if f.is_dxv() => {
+            encode.dxv_compression = match level {
+                "none" => bae_media::DxvCompression::None,
+                "compressed" | "default" => bae_media::DxvCompression::Compressed,
+                _ => return Err(bad("dxv (compressed | none)")),
+            };
+        }
         (format, Some(_)) if !format.is_image() => {
             return Err(RenderError::Other(
-                "compression applies to png, tiff, jpeg, tga, exr and hap".into(),
+                "compression applies to png, tiff, jpeg, tga, exr, hap and dxv".into(),
             ));
         }
         _ => {}
@@ -2027,6 +2303,10 @@ fn encode_settings(
     }
     if format == ExportFormat::Exr && encode.alpha == AlphaMode::Straight {
         // OpenEXR colour is premultiplied by definition (AE offers nothing else).
+        encode.alpha = AlphaMode::Premultiplied;
+    }
+    if format == ExportFormat::QuickTimeDxvNormalAlpha && encode.has_alpha() {
+        // Resolume DXV3 DXT5 stores premultiplied RGB (FFmpeg decodes it as DXT4).
         encode.alpha = AlphaMode::Premultiplied;
     }
     encode.threads = settings.threads;
@@ -2184,7 +2464,7 @@ impl Sink {
             };
             if audio.is_some() {
                 let format = settings.audio;
-                // Animation, HAP (and non-macOS ProRes) movies are written without a
+                // Animation, HAP, DXV3 (and non-macOS ProRes) movies are written without a
                 // platform encoder: their sound is always PCM.
                 let pcm = (settings.pcm_audio && settings.format.is_quicktime())
                     || settings.format.only_pcm();
@@ -2218,6 +2498,12 @@ impl Sink {
                     bae_media::HapProfile::HapAlpha => HapGpuMode::Dxt5,
                     bae_media::HapProfile::HapQ => HapGpuMode::YCoCgDxt5,
                     bae_media::HapProfile::HapQAlpha => HapGpuMode::YCoCgDxt5Alpha,
+                }),
+                bae_media::VideoCodec::Dxv(profile) => ReadbackFormat::Dxv(match profile {
+                    bae_media::DxvProfile::Normal => DxvGpuMode::Normal,
+                    bae_media::DxvProfile::NormalAlpha => DxvGpuMode::NormalAlpha,
+                    bae_media::DxvProfile::High => DxvGpuMode::High,
+                    bae_media::DxvProfile::HighAlpha => DxvGpuMode::HighAlpha,
                 }),
                 _ => encoder
                     .input_format()
@@ -2440,7 +2726,7 @@ impl Sink {
 impl From<ReadbackFormat> for bae_media::PixelFormat {
     fn from(value: ReadbackFormat) -> Self {
         match value {
-            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) => Self::Rgba8,
+            ReadbackFormat::Rgba8 | ReadbackFormat::Hap(_) | ReadbackFormat::Dxv(_) => Self::Rgba8,
             ReadbackFormat::Bgra8 => Self::Bgra8,
             ReadbackFormat::Rgba16Float => Self::Rgba16Float,
             ReadbackFormat::Rgba32Float => Self::Rgba32Float,

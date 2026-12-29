@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! bae render <PROJECT> --comp <PATH|NAME> [--frame N | --time S | --frames A-B|all]
-//!            [-o FILE|PATTERN] [--format png|tiff|jpeg|tga|exr|h264|hevc|mov-h264|mov-hevc|mov-animation|hap|hap-alpha|hap-q|hap-q-alpha|prores|prores4444]
+//!            [-o FILE|PATTERN] [--format png|tiff|jpeg|tga|exr|h264|hevc|mov-h264|mov-hevc|mov-animation|hap|hap-alpha|hap-q|hap-q-alpha|dxv|dxv-alpha|dxv-hq|dxv-hq-alpha|prores|prores4444]
 //!            [--compression LEVEL] [--bits 8|16|32] [--threads N]
 //!            [--resolution full|half|third|quarter|N] [--depth 8|16|32]
 //!            [--alpha straight|premultiplied|background] [--roi X,Y,W,H]
@@ -226,7 +226,7 @@ fn args(cmd: clap::Command) -> clap::Command {
             .value_parser(ExportFormat::NAMES)
             .help(
                 "png | tiff | jpeg | tga | exr image sequences, wav, h264 | hevc | mov-h264 | mov-hevc | mov-animation | \
-                 hap | hap-alpha | hap-q | hap-q-alpha | prores-proxy | prores-lt | prores422 | prores (422 HQ) | prores4444 | prores4444-xq movies. Default: from the -o extension, else png",
+                 hap | hap-alpha | hap-q | hap-q-alpha | dxv | dxv-alpha | dxv-hq | dxv-hq-alpha | prores-proxy | prores-lt | prores422 | prores (422 HQ) | prores4444 | prores4444-xq movies. Default: from the -o extension, else png",
             ),
     )
     .arg(
@@ -237,7 +237,8 @@ fn args(cmd: clap::Command) -> clap::Command {
                 "png: none | fastest | fast (default) | balanced | high | 0-9; \
                  tiff: none (default) | lzw | deflate; jpeg: quality 1-100 (default 90); tga: none (default) | rle; \
                  exr: none | rle | zips | zip (default) | piz; \
-                 hap: snappy (default, 16 chunks) | snappy-1..64 | none",
+                 hap: snappy (default, 16 chunks) | snappy-1..64 | none; \
+                 dxv: compressed (default) | none",
             ),
     )
     .arg(
@@ -660,7 +661,7 @@ fn run(
     {
         anyhow::bail!(
             "{} output has no alpha channel (RGB only, like AE); for alpha use mov-hevc \
-             (macOS), prores4444, mov-animation, hap-alpha, hap-q-alpha or an image sequence",
+             (macOS), prores4444, mov-animation, hap-alpha, hap-q-alpha, dxv-alpha, dxv-hq-alpha or an image sequence",
             format.name()
         );
     }

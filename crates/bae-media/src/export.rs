@@ -138,6 +138,99 @@ impl Default for HapCompression {
     }
 }
 
+/// Resolume DXV3 codec profiles (QuickTime `.mov` with GPU-ready compressed textures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DxvProfile {
+    /// Normal Quality, No Alpha (`DXT1`, 8 bytes per 4×4 block).
+    Normal,
+    /// Normal Quality with Alpha (`DXT5` premultiplied, 16 bytes per 4×4 block).
+    NormalAlpha,
+    /// High Quality, No Alpha (`YCG6`: Y BC4 + 4:2:0 Co/Cg BC5).
+    High,
+    /// High Quality with Alpha (`YG10`: Y/Alpha BC5 + 4:2:0 Co/Cg BC5).
+    HighAlpha,
+}
+
+impl DxvProfile {
+    /// QuickTime sample description FourCC.
+    pub fn fourcc(self) -> &'static [u8; 4] {
+        b"DXD3"
+    }
+
+    /// DXV3 4-byte frame header tag (big-endian ASCII stored little-endian).
+    pub fn frame_tag(self) -> [u8; 4] {
+        match self {
+            Self::Normal => *b"1TXD",
+            Self::NormalAlpha => *b"5TXD",
+            Self::High => *b"6GCY",
+            Self::HighAlpha => *b"01GY",
+        }
+    }
+
+    /// QuickTime compressor name.
+    pub fn compressor_name(self) -> &'static str {
+        "DXV 3"
+    }
+
+    /// Whether the profile carries an alpha channel.
+    pub fn supports_alpha(self) -> bool {
+        matches!(self, Self::NormalAlpha | Self::HighAlpha)
+    }
+
+    /// Coded texture dimensions required by DXV3.
+    ///
+    /// Normal profiles pad both width and height to 16 pixels (required by Resolume).
+    /// High-quality YCoCg profiles pad width to 16 and height to 8 (matching FFmpeg's
+    /// `dxv.c` 4:2:0 chroma block layout, e.g. `1920×1080` stays `1920×1080`).
+    pub fn coded_size(self, width: u32, height: u32) -> (u32, u32) {
+        let cw = width.div_ceil(16) * 16;
+        let ch = match self {
+            Self::Normal | Self::NormalAlpha => height.div_ceil(16) * 16,
+            Self::High | Self::HighAlpha => height.div_ceil(8) * 8,
+        };
+        (cw.max(16), ch.max(if self.is_high() { 8 } else { 16 }))
+    }
+
+    /// Whether this is one of the YCoCg high-quality profiles (`YCG6` / `YG10`).
+    pub fn is_high(self) -> bool {
+        matches!(self, Self::High | Self::HighAlpha)
+    }
+
+    /// Plane 0 (luma / combined texture) size in bytes for a `width × height` frame.
+    pub fn plane0_bytes(self, width: u32, height: u32) -> usize {
+        let (cw, ch) = self.coded_size(width, height);
+        let blocks = (cw / 4) as usize * (ch / 4) as usize;
+        match self {
+            Self::Normal | Self::High => blocks * 8,
+            Self::NormalAlpha | Self::HighAlpha => blocks * 16,
+        }
+    }
+
+    /// Plane 1 (4:2:0 Co/Cg BC5 chroma) size in bytes; zero for Normal profiles.
+    pub fn plane1_bytes(self, width: u32, height: u32) -> usize {
+        if !self.is_high() {
+            return 0;
+        }
+        let (cw, ch) = self.coded_size(width, height);
+        (cw / 8) as usize * (ch / 8) as usize * 16
+    }
+
+    /// Total raw compressed block bytes across all texture planes.
+    pub fn compressed_frame_bytes(self, width: u32, height: u32) -> usize {
+        self.plane0_bytes(width, height) + self.plane1_bytes(width, height)
+    }
+}
+
+/// Second-stage compression mode for DXV3 texture streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DxvCompression {
+    /// DXV3 LZ / opcode compression (default).
+    #[default]
+    Compressed,
+    /// Store uncompressed texture blocks (raw flag for DXT1/DXT5; literal opcodes for YCG6/YG10).
+    None,
+}
+
 /// OpenEXR compression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExrCompression {
@@ -218,6 +311,9 @@ pub enum VideoCodec {
     /// with optional chunked Snappy compression. Written by [`crate::mov_hap`]
     /// on every platform.
     Hap(HapProfile),
+    /// Resolume DXV3 (`DXD3`: `DXT1`, `DXT5`, `YCG6`, `YG10`) in a QuickTime movie.
+    /// Written by [`crate::mov_dxv`] on every platform.
+    Dxv(DxvProfile),
     /// OpenEXR image sequence (half or float).
     Exr(ExrCompression),
     /// TIFF image sequence (8 or 16 bit, or 32-bit float).
@@ -251,6 +347,7 @@ impl VideoCodec {
             Self::Png | Self::Animation | Self::Exr(_) | Self::Tiff(_) | Self::Targa { .. } => true,
             Self::ProRes(profile) => profile.supports_alpha(),
             Self::Hap(profile) => profile.supports_alpha(),
+            Self::Dxv(profile) => profile.supports_alpha(),
         }
     }
 }
@@ -366,6 +463,9 @@ pub struct EncodeSettings {
     /// HAP second-stage compression (HAP only).
     #[serde(default)]
     pub hap_compression: HapCompression,
+    /// DXV3 second-stage compression (DXV3 only).
+    #[serde(default)]
+    pub dxv_compression: DxvCompression,
     /// Worker threads compressing and writing image-sequence files; `None` =
     /// one per logical core (capped so queued frames stay within
     /// [`SEQUENCE_QUEUE_BYTES`]). Not written to the output.
@@ -408,6 +508,7 @@ impl EncodeSettings {
             VideoCodec::Png
             | VideoCodec::Animation
             | VideoCodec::Hap(_)
+            | VideoCodec::Dxv(_)
             | VideoCodec::Tiff(_)
             | VideoCodec::Jpeg(_)
             | VideoCodec::Targa { .. } => ColorInfo::srgb(),
@@ -450,6 +551,7 @@ impl EncodeSettings {
             audio: None,
             png_compression: PngCompression::default(),
             hap_compression: HapCompression::default(),
+            dxv_compression: DxvCompression::default(),
             threads: None,
             hardware_prores: false,
         }
@@ -486,6 +588,7 @@ impl EncodeSettings {
             VideoCodec::Tiff(_) => matches!(self.bit_depth, 8 | 16 | 32),
             VideoCodec::Animation
             | VideoCodec::Hap(_)
+            | VideoCodec::Dxv(_)
             | VideoCodec::Jpeg(_)
             | VideoCodec::Targa { .. } => self.bit_depth == 8,
             VideoCodec::Exr(_) => matches!(self.bit_depth, 16 | 32),
@@ -529,6 +632,19 @@ impl EncodeSettings {
                     || !(1..=2).contains(&audio.channels))
             {
                 return bad("HAP movies carry mono or stereo PCM sound".into());
+            }
+            return Ok(());
+        }
+        if matches!(self.codec, VideoCodec::Dxv(_)) {
+            if !mov {
+                return bad("DXV3 movies are QuickTime (.mov) files".into());
+            }
+            if let Some(audio) = &self.audio
+                && (crate::pcm::Pcm::from_codec(&audio.codec).is_none()
+                    || !PCM_SAMPLE_RATES.contains(&audio.sample_rate)
+                    || !(1..=2).contains(&audio.channels))
+            {
+                return bad("DXV3 movies carry mono or stereo PCM sound".into());
             }
             return Ok(());
         }

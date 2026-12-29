@@ -607,8 +607,8 @@ impl CustomSpan {
 }
 
 /// QuickTime is a container; the video codec is a separate output setting
-/// (AE's order: Animation first, followed by ProRes, H.264/HEVC, and HAP).
-const QT_CODECS: [(ExportFormat, &str); 13] = [
+/// (AE's order: Animation first, followed by ProRes, H.264/HEVC, HAP, and DXV3).
+const QT_CODECS: [(ExportFormat, &str); 17] = [
     (ExportFormat::QuickTimeAnimation, "Animation"),
     (ExportFormat::ProRes422, "Apple ProRes 422"),
     (ExportFormat::ProRes, "Apple ProRes 422 HQ"),
@@ -622,6 +622,16 @@ const QT_CODECS: [(ExportFormat, &str); 13] = [
     (ExportFormat::QuickTimeHapAlpha, "HAP Alpha"),
     (ExportFormat::QuickTimeHapQ, "HAP Q"),
     (ExportFormat::QuickTimeHapQAlpha, "HAP Q Alpha"),
+    (ExportFormat::QuickTimeDxvNormal, "DXV3 Normal Quality"),
+    (
+        ExportFormat::QuickTimeDxvNormalAlpha,
+        "DXV3 Normal Quality with Alpha",
+    ),
+    (ExportFormat::QuickTimeDxvHigh, "DXV3 High Quality"),
+    (
+        ExportFormat::QuickTimeDxvHighAlpha,
+        "DXV3 High Quality with Alpha",
+    ),
 ];
 
 /// The QuickTime codecs this system can write.
@@ -2134,7 +2144,7 @@ fn quicktime_video(
             if dialog::dropdown(ui, "qt-codec", &mut i, &names, 300.0).changed() {
                 let prev = *format;
                 *format = codecs[i].0;
-                if prev.is_hap() != format.is_hap() {
+                if prev.is_hap() != format.is_hap() || prev.is_dxv() != format.is_dxv() {
                     *compression = None;
                 }
             }
@@ -2192,6 +2202,30 @@ fn quicktime_video(
                         };
                     }
                 });
+            });
+        });
+    }
+    if format.is_dxv() {
+        ui.add_space(12.0);
+        dialog::group_box(ui, GroupTitle::Text(tr("DXV3 Settings")), |ui| {
+            dialog::enabled_ui(ui, false, |ui| {
+                option_row(ui, 90.0, tr("Performance:"), |ui| {
+                    dialog::fixed_dropdown(ui, "dxv-perf", tr("GPU Compute"), 200.0);
+                });
+            });
+            ui.add_space(8.0);
+            let is_none = compression.as_deref() == Some("none");
+            let mut comp_idx = usize::from(is_none);
+            option_row(ui, 90.0, tr("Compression:"), |ui| {
+                let choices = [Choice::Item(tr("Compressed")), Choice::Item(tr("None"))];
+                if dialog::dropdown(ui, "dxv-compression", &mut comp_idx, &choices, 200.0).changed()
+                {
+                    *compression = if comp_idx == 1 {
+                        Some("none".to_owned())
+                    } else {
+                        None
+                    };
+                }
             });
         });
     }
@@ -2473,6 +2507,8 @@ pub(crate) const STRINGS: &[&str] = &[
     "Snappy",
     "Chunks:",
     "GPU Compute",
+    "DXV3 Settings",
+    "Compressed",
 ];
 
 #[cfg(test)]

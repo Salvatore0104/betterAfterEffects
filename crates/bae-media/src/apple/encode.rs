@@ -158,6 +158,7 @@ fn movie_codec(settings: &EncodeSettings) -> bool {
         VideoCodec::Png
         | VideoCodec::Animation
         | VideoCodec::Hap(_)
+        | VideoCodec::Dxv(_)
         | VideoCodec::Exr(_)
         | VideoCodec::Tiff(_)
         | VideoCodec::Jpeg(_)
@@ -888,6 +889,7 @@ fn video_settings(
             VideoCodec::Png
             | VideoCodec::Animation
             | VideoCodec::Hap(_)
+            | VideoCodec::Dxv(_)
             | VideoCodec::Exr(_)
             | VideoCodec::Tiff(_)
             | VideoCodec::Jpeg(_)
