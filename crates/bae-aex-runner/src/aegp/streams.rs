@@ -505,34 +505,35 @@ fn missing(id: u32, which: i32) -> Cow<'static, str> {
     format!("stream {which} ({name}) of layer {id}").into()
 }
 
-/// A stream's value at `t` (in `mode`), or why not.
+/// A stream's value at `t` (in `mode`, or the frame's current time when `None`), or why not.
 fn value_at(
     frame: &mut FrameCall,
     s: StreamRef,
     mode: ae::AEGP_LTimeMode,
-    t: &ae::A_Time,
+    t: Option<&ae::A_Time>,
     pre_expression: bool,
 ) -> Result<ae::AEGP_StreamVal2, Cow<'static, str>> {
-    let now = is_now(&frame.when, mode, t);
+    let now = t.is_none_or(|t| is_now(&frame.when, mode, t));
     match s {
         StreamRef::Param(i) => {
-            let seconds = f64::from(t.value) / f64::from(t.scale.max(1));
-            let layer_t = if mode == ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode {
-                seconds
-            } else {
-                layer_seconds(
-                    &frame.when,
-                    ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode,
-                    seconds,
-                )
-            };
-            let value = if now {
-                frame
+            let value = match t {
+                Some(t) if !now => {
+                    let seconds = f64::from(t.value) / f64::from(t.scale.max(1));
+                    let layer_t = if mode == ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode {
+                        seconds
+                    } else {
+                        layer_seconds(
+                            &frame.when,
+                            ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode,
+                            seconds,
+                        )
+                    };
+                    param_value_at(frame, i, layer_t)
+                }
+                _ => frame
                     .defs
                     .get(i)
-                    .and_then(|d| param_value(d, &frame.when, frame.layer_id(i)))
-            } else {
-                param_value_at(frame, i, layer_t)
+                    .and_then(|d| param_value(d, &frame.when, frame.layer_id(i))),
             };
             Ok(value.ok_or("a parameter's value at another time")?)
         }
@@ -551,11 +552,17 @@ fn value_at(
                 return Err(missing(layer, which));
             };
             // (In layer time: of that layer, not of the effect's.)
-            let seconds = f64::from(t.value) / f64::from(t.scale.max(1));
-            let asked = slot_seconds(frame, layer, mode, seconds);
             let comp = ae::AEGP_LTimeMode_CompTime as ae::AEGP_LTimeMode;
             let current = slot_seconds(frame, layer, comp, frame.when.comp_seconds());
-            let now = (asked - current).abs() <= 0.5 / f64::from(t.scale.max(1));
+            let (asked, now) = match t {
+                Some(t) => {
+                    let seconds = f64::from(t.value) / f64::from(t.scale.max(1));
+                    let asked = slot_seconds(frame, layer, mode, seconds);
+                    let now = (asked - current).abs() <= 0.5 / f64::from(t.scale.max(1));
+                    (asked, now)
+                }
+                None => (current, true),
+            };
             let sent = frame.slot(layer).is_some_and(|s| s.keys.is_some());
             if let Some(e) = st.expression.as_ref().filter(|_| !pre_expression) {
                 // (Before BAE says it, and when it fails: what it starts from.)
@@ -1209,9 +1216,9 @@ unsafe extern "C" fn new_value(
     pre_expression: ae::A_Boolean,
     value: *mut ae::AEGP_StreamValue2,
 ) -> ae::A_Err {
-    // SAFETY: called in a command or idle hook; the plug-in's handle, time
-    // and out value.
-    let (frame, Some(s), Some(t), Some(out)) = (
+    // SAFETY: called in a command or idle hook; the plug-in's handle, optional
+    // time (null means the frame's current time) and out value.
+    let (frame, Some(s), t, Some(out)) = (
         unsafe { frame() },
         unsafe { stream(h) },
         unsafe { time.as_ref() },
@@ -1220,7 +1227,7 @@ unsafe extern "C" fn new_value(
         return bad();
     };
     let Some(frame) = frame else {
-        let StreamRef::Layer { layer, which } = s else {
+        let (StreamRef::Layer { layer, which }, Some(t)) = (s, t) else {
             return bad();
         };
         return match idle_value(layer, which, mode, t, pre_expression) {
@@ -1355,7 +1362,7 @@ unsafe extern "C" fn layer_stream_value(
     }
     let value = match frame {
         Some(frame) => {
-            value_at(frame, s, mode, t, pre_expression != 0).map_err(|what| not_given(&what))
+            value_at(frame, s, mode, Some(t), pre_expression != 0).map_err(|what| not_given(&what))
         }
         None if super::idle::layer(layer).is_some() => {
             idle_value(id, which as i32, mode, t, pre_expression)
@@ -2227,6 +2234,32 @@ pub(super) mod tests {
                 assert!(v.val.mask.is_null());
                 dispose_stream(h);
                 suite.AEGP_DisposeMask.unwrap()(m);
+            }
+        });
+    }
+
+    #[test]
+    fn null_time_reads_current_frame_value() {
+        with_frame(|frame| {
+            frame.defs[1].u.fs_d.value = 3.5;
+            let mode = ae::AEGP_LTimeMode_LayerTime as ae::AEGP_LTimeMode;
+            let param_h = new_stream(StreamRef::Param(1));
+            let layer_h = new_stream(StreamRef::Layer { layer: 1, which: 1 });
+            // SAFETY: live streams of the running frame; null time means now.
+            unsafe {
+                let mut v: ae::AEGP_StreamValue2 = std::mem::zeroed();
+                assert_eq!(
+                    new_value(0, param_h, mode, std::ptr::null(), 1, &mut v),
+                    ok()
+                );
+                assert_eq!(v.val.one_d, 3.5);
+                assert_eq!(
+                    new_value(0, layer_h, mode, std::ptr::null(), 1, &mut v),
+                    ok()
+                );
+                assert_eq!((v.val.three_d.x, v.val.three_d.y), (10.0, 20.0));
+                dispose_stream(param_h);
+                dispose_stream(layer_h);
             }
         });
     }
