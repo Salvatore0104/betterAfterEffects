@@ -24,6 +24,8 @@ const KEPT: u64 = 512 << 20;
 pub(crate) struct Staging {
     /// Mapped, oldest first.
     buffers: Mutex<Vec<(wgpu::Buffer, Instant)>>,
+    /// Device-local `STORAGE | COPY_DST` buffers for compressed uploads.
+    storage: Mutex<Vec<(wgpu::Buffer, Instant)>>,
     textures: Mutex<Vec<(wgpu::Texture, Instant)>>,
 }
 
@@ -56,6 +58,7 @@ impl Staging {
     fn release(&self, rested: Duration) {
         let old = |used: &Instant| used.elapsed() >= rested;
         self.buffers.lock().retain(|(_, used)| !old(used));
+        self.storage.lock().retain(|(_, used)| !old(used));
         self.textures.lock().retain(|(_, used)| !old(used));
     }
 
@@ -74,6 +77,28 @@ impl Staging {
             return;
         }
         let mut buffers = self.buffers.lock();
+        buffers.push((buffer, Instant::now()));
+        let mut bytes: u64 = buffers.iter().map(|(b, _)| b.size()).sum();
+        while bytes > KEPT {
+            bytes -= buffers.remove(0).0.size();
+        }
+    }
+
+    fn storage_buffer(&self, bytes: u64) -> Option<wgpu::Buffer> {
+        let mut buffers = self.storage.lock();
+        let fits = |size: u64| (bytes..=2 * bytes).contains(&size);
+        let at = (buffers.iter().enumerate())
+            .filter(|(_, (buffer, _))| fits(buffer.size()))
+            .min_by_key(|(_, (buffer, _))| buffer.size())?
+            .0;
+        Some(buffers.remove(at).0)
+    }
+
+    fn keep_storage(&self, buffer: wgpu::Buffer) {
+        if SHORT.load(Relaxed) {
+            return;
+        }
+        let mut buffers = self.storage.lock();
         buffers.push((buffer, Instant::now()));
         let mut bytes: u64 = buffers.iter().map(|(b, _)| b.size()).sum();
         while bytes > KEPT {
@@ -183,5 +208,43 @@ impl Pixels {
             });
         self.uploading.until_done();
         converted
+    }
+
+    /// Copies the first `bytes` of this staging buffer into a pooled GPU storage
+    /// buffer and runs `record` in the same command encoder (one submission).
+    pub(crate) fn upload_storage<R>(
+        self,
+        gpu: &MediaGpu,
+        bytes: u64,
+        record: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer) -> Result<R, MediaError>,
+    ) -> Result<R, MediaError> {
+        let (ctx, staging) = (gpu.context(), gpu.staging());
+        self.buffer.unmap();
+        let storage = staging.storage_buffer(bytes).unwrap_or_else(|| {
+            ctx.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bae.media.upload.storage"),
+                size: bytes.next_multiple_of(1 << 16).max(64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+        let label = Some("bae.media.staging.storage");
+        let mut encoder =
+            (ctx.device()).create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
+        encoder.copy_buffer_to_buffer(&self.buffer, 0, &storage, 0, bytes);
+        let result = record(&mut encoder, &storage)?;
+        ctx.queue().submit([encoder.finish()]);
+        // Commands execute in submission order, so the storage buffer can be
+        // reused immediately by the next upload on this queue.
+        staging.keep_storage(storage);
+        let (buffer, staging) = (self.buffer.clone(), Arc::downgrade(staging));
+        self.buffer
+            .map_async(wgpu::MapMode::Write, .., move |mapped| {
+                if let (Ok(()), Some(staging)) = (mapped, staging.upgrade()) {
+                    staging.keep(buffer);
+                }
+            });
+        self.uploading.until_done();
+        Ok(result)
     }
 }

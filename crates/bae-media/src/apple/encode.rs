@@ -153,6 +153,7 @@ fn movie_codec(settings: &EncodeSettings) -> bool {
         VideoCodec::ProRes(_) => !mp4,
         VideoCodec::Png
         | VideoCodec::Animation
+        | VideoCodec::Hap(_)
         | VideoCodec::Exr(_)
         | VideoCodec::Tiff(_)
         | VideoCodec::Jpeg(_) => false,
@@ -769,6 +770,7 @@ fn video_settings(settings: &EncodeSettings) -> Retained<NSDictionary<NSString, 
             VideoCodec::ProRes(profile) => prores_codec(profile),
             VideoCodec::Png
             | VideoCodec::Animation
+            | VideoCodec::Hap(_)
             | VideoCodec::Exr(_)
             | VideoCodec::Tiff(_)
             | VideoCodec::Jpeg(_) => None,

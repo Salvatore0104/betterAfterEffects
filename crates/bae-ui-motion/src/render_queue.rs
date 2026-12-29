@@ -62,6 +62,10 @@ pub const FORMATS: &[ExportFormat] = &[
     ExportFormat::ProRes,
     ExportFormat::ProRes4444,
     ExportFormat::QuickTimeAnimation,
+    ExportFormat::QuickTimeHap,
+    ExportFormat::QuickTimeHapAlpha,
+    ExportFormat::QuickTimeHapQ,
+    ExportFormat::QuickTimeHapQAlpha,
     ExportFormat::Wav,
 ];
 
@@ -139,8 +143,8 @@ pub(crate) const PROXY_USES: [(ProxyUse, &str); 4] = [
 type OmSettings = (ExportFormat, Channels, f64);
 
 /// AE 26's Output Module templates in its menu order and what BAE writes for
-/// them (`None`: greyed, a format BAE does not write).
-const OM_TEMPLATES: [(&str, Option<OmSettings>); 12] = [
+/// them (`None`: greyed, a format BAE does not write), plus BAE's HAP presets.
+const OM_TEMPLATES: [(&str, Option<OmSettings>); 16] = [
     ("Multi-Machine Sequence", None),
     (
         "TIFF Sequence with Alpha",
@@ -204,6 +208,38 @@ const OM_TEMPLATES: [(&str, Option<OmSettings>); 12] = [
         Some((
             ExportFormat::ProRes422,
             Channels::Rgb,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "HAP",
+        Some((
+            ExportFormat::QuickTimeHap,
+            Channels::Rgb,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "HAP Alpha",
+        Some((
+            ExportFormat::QuickTimeHapAlpha,
+            Channels::RgbAlpha,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "HAP Q",
+        Some((
+            ExportFormat::QuickTimeHapQ,
+            Channels::Rgb,
+            DEFAULT_BIT_RATE_MBPS,
+        )),
+    ),
+    (
+        "HAP Q Alpha",
+        Some((
+            ExportFormat::QuickTimeHapQAlpha,
+            Channels::RgbAlpha,
             DEFAULT_BIT_RATE_MBPS,
         )),
     ),
@@ -328,9 +364,10 @@ pub fn format_available(format: ExportFormat) -> bool {
     if let Some(codec) = mf_codec(format) {
         return bae_media::media_foundation::encoder_available(codec);
     }
-    // Animation movies are written by BAE itself on every platform.
+    // Animation and HAP movies are written by BAE itself on every platform.
     format == ExportFormat::Wav
         || format == ExportFormat::QuickTimeAnimation
+        || format.is_hap()
         || format.is_image()
         || cfg!(target_os = "macos")
 }
@@ -444,7 +481,9 @@ pub fn supports_alpha(format: ExportFormat) -> bool {
 /// with Alpha" template.
 pub fn default_channels(format: ExportFormat) -> Channels {
     match format {
-        ExportFormat::ProRes4444 => Channels::RgbAlpha,
+        ExportFormat::ProRes4444
+        | ExportFormat::QuickTimeHapAlpha
+        | ExportFormat::QuickTimeHapQAlpha => Channels::RgbAlpha,
         _ => Channels::Rgb,
     }
 }
@@ -830,7 +869,10 @@ pub const AUDIO_BITS: [u16; 3] = [8, 16, 32];
 /// without PCM) takes fewer (Windows' encoder only 44.1 and 48 kHz).
 pub fn audio_rates(format: ExportFormat, pcm_audio: bool) -> &'static [u32] {
     let aac = matches!(format, ExportFormat::H264 | ExportFormat::Hevc)
-        || (format.is_quicktime() && format != ExportFormat::QuickTimeAnimation && !pcm_audio);
+        || (format.is_quicktime()
+            && format != ExportFormat::QuickTimeAnimation
+            && !format.is_hap()
+            && !pcm_audio);
     if aac && cfg!(windows) {
         &[44_100, 48_000]
     } else if aac {
@@ -1704,6 +1746,7 @@ fn export_settings(
                 .filter(|c| EXR_COMPRESSIONS.iter().any(|(_, n)| n == c))
                 .unwrap_or_else(|| DEFAULT_EXR_COMPRESSION.into()),
         ),
+        f if f.is_hap() => job.compression.clone(),
         _ => None,
     };
     if job.format.is_image() {
@@ -3733,6 +3776,10 @@ pub(crate) fn format_label(format: ExportFormat) -> &'static str {
         ExportFormat::ProRes => "QuickTime (Apple ProRes 422 HQ)",
         ExportFormat::ProRes4444 => "QuickTime (Apple ProRes 4444)",
         ExportFormat::QuickTimeAnimation => "QuickTime (Animation)",
+        ExportFormat::QuickTimeHap => "QuickTime (HAP)",
+        ExportFormat::QuickTimeHapAlpha => "QuickTime (HAP Alpha)",
+        ExportFormat::QuickTimeHapQ => "QuickTime (HAP Q)",
+        ExportFormat::QuickTimeHapQAlpha => "QuickTime (HAP Q Alpha)",
     }
 }
 
@@ -3867,6 +3914,18 @@ pub(crate) const ZH: &[(&str, &str)] = &[
     // Output module (AE 26 输出模块设置)
     ("PNG Sequence", "PNG 序列"),
     ("QuickTime (Animation)", "QuickTime (动画)"),
+    ("QuickTime (HAP)", "QuickTime (HAP)"),
+    ("QuickTime (HAP Alpha)", "QuickTime (HAP Alpha)"),
+    ("QuickTime (HAP Q)", "QuickTime (HAP Q)"),
+    ("QuickTime (HAP Q Alpha)", "QuickTime (HAP Q Alpha)"),
+    ("HAP", "HAP"),
+    ("HAP Alpha", "HAP Alpha"),
+    ("HAP Q", "HAP Q"),
+    ("HAP Q Alpha", "HAP Q Alpha"),
+    ("HAP Settings", "HAP 设置"),
+    ("Snappy", "Snappy"),
+    ("Chunks:", "分块数:"),
+    ("GPU Compute", "GPU 计算"),
     ("TIFF Sequence", "TIFF 序列"),
     ("OpenEXR Sequence", "OpenEXR 序列"),
     ("Channels", "通道"),
@@ -4985,6 +5044,7 @@ mod tests {
                 format_available(f),
                 f == ExportFormat::Wav
                     || f == ExportFormat::QuickTimeAnimation
+                    || f.is_hap()
                     || f.is_image()
                     || cfg!(target_os = "macos"),
                 "{f:?}"

@@ -237,7 +237,10 @@ impl ClipTrimmer for MediaClipTrimmer {
         let plan =
             bae_media::plan_trim(&info, sync.as_deref(), &request).map_err(|e| e.to_string())?;
         let quicktime_codec = match codec {
-            Some(c) => matches!(c, VideoCodec::ProRes(_) | VideoCodec::Animation),
+            Some(c) => matches!(
+                c,
+                VideoCodec::ProRes(_) | VideoCodec::Animation | VideoCodec::Hap(_)
+            ),
             None => cfg!(target_vendor = "apple"),
         };
         if !plan.passthrough && quicktime_codec {
@@ -297,6 +300,10 @@ fn parse_codec(name: &str) -> Result<VideoCodec, String> {
         "prores_4444" => VideoCodec::ProRes(ProResProfile::P4444),
         "prores_4444_xq" => VideoCodec::ProRes(ProResProfile::P4444Xq),
         "animation" => VideoCodec::Animation,
+        "hap" => VideoCodec::Hap(bae_media::HapProfile::Hap),
+        "hap_alpha" | "hap-alpha" => VideoCodec::Hap(bae_media::HapProfile::HapAlpha),
+        "hap_q" | "hap-q" => VideoCodec::Hap(bae_media::HapProfile::HapQ),
+        "hap_q_alpha" | "hap-q-alpha" => VideoCodec::Hap(bae_media::HapProfile::HapQAlpha),
         other => return Err(format!("unknown codec {other}")),
     })
 }

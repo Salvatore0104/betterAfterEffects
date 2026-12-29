@@ -63,6 +63,7 @@ pub mod memory;
 mod meta;
 pub mod mix;
 pub mod mov_animation;
+pub mod mov_hap;
 mod movie_file;
 mod mp4;
 mod orientation;
@@ -113,7 +114,8 @@ pub use audio::{AudioBuffer, AudioSource, FileAudio, MemoryAudio, Waveform};
 pub use audio_fx::eq_band_response_db;
 pub use export::{
     EncodeOutput, EncodeSettings, EncodeStats, Encoder, EncoderFormat, ExrCompression,
-    MediaEncoders, PngCompression, ProResProfile, TiffCompression, VideoCodec,
+    HapCompression, HapProfile, MediaEncoders, PngCompression, ProResProfile, TiffCompression,
+    VideoCodec,
 };
 pub use trim::{TimeRange, TrimMode, TrimPlan, TrimRequest, TrimResult, Trimmer, plan_trim};
 pub use yuv::YuvLayout;
@@ -125,6 +127,7 @@ pub fn builtin_formats() -> Vec<Arc<dyn MediaFormat>> {
     let mut formats = still::formats();
     formats.push(Arc::new(psd::Photoshop));
     formats.push(Arc::new(mov_animation::AnimationFormat));
+    formats.push(Arc::new(mov_hap::HapFormat));
     #[cfg(target_vendor = "apple")]
     formats.push(Arc::new(apple::AvFoundationFormat));
     #[cfg(windows)]
@@ -139,6 +142,7 @@ pub fn builtin_encoders() -> Vec<Arc<dyn EncoderFormat>> {
     let mut encoders: Vec<Arc<dyn EncoderFormat>> = vec![
         Arc::new(export::ImageSequenceFormat),
         Arc::new(mov_animation::AnimationFormat),
+        Arc::new(mov_hap::HapFormat),
     ];
     #[cfg(target_vendor = "apple")]
     encoders.push(Arc::new(apple::AvWriterFormat));

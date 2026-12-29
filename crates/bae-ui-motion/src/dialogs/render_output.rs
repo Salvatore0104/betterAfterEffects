@@ -574,14 +574,18 @@ impl CustomSpan {
 }
 
 /// QuickTime is a container; the video codec is a separate output setting
-/// (AE's order: Animation first).
-const QT_CODECS: [(ExportFormat, &str); 6] = [
+/// (AE's order: Animation first, followed by ProRes, H.264/HEVC, and HAP).
+const QT_CODECS: [(ExportFormat, &str); 10] = [
     (ExportFormat::QuickTimeAnimation, "Animation"),
     (ExportFormat::ProRes422, "Apple ProRes 422"),
     (ExportFormat::ProRes, "Apple ProRes 422 HQ"),
     (ExportFormat::ProRes4444, "Apple ProRes 4444"),
     (ExportFormat::QuickTimeH264, "H.264"),
     (ExportFormat::QuickTimeHevc, "HEVC"),
+    (ExportFormat::QuickTimeHap, "HAP"),
+    (ExportFormat::QuickTimeHapAlpha, "HAP Alpha"),
+    (ExportFormat::QuickTimeHapQ, "HAP Q"),
+    (ExportFormat::QuickTimeHapQAlpha, "HAP Q Alpha"),
 ];
 
 /// The QuickTime codecs this system can write.
@@ -1675,6 +1679,7 @@ fn sub_dialog(
                     bit_rate: rate,
                     pcm_audio: pcm,
                     bits,
+                    compression,
                     ..
                 } = opts;
                 let h264 = !format.is_quicktime();
@@ -1721,7 +1726,7 @@ fn sub_dialog(
                         (true, 0) => h264_video(ui, *format, rate, bits),
                         (true, 1) => h264_audio(ui),
                         (true, _) => h264_multiplexer(ui),
-                        (false, 0) => quicktime_video(ui, format, rate, bits),
+                        (false, 0) => quicktime_video(ui, format, rate, bits, compression),
                         (false, _) => quicktime_audio(ui, format, pcm),
                     }
                 });
@@ -1947,17 +1952,82 @@ fn exr_options(ui: &mut Ui, opts: &mut Opts) {
     });
 }
 
-fn quicktime_video(ui: &mut Ui, format: &mut ExportFormat, rate: &mut f64, bits: &mut u8) {
+fn quicktime_video(
+    ui: &mut Ui,
+    format: &mut ExportFormat,
+    rate: &mut f64,
+    bits: &mut u8,
+    compression: &mut Option<String>,
+) {
     dialog::group_box(ui, GroupTitle::Text(tr("Video Codec")), |ui| {
         option_row(ui, 90.0, tr("Video Codec:"), |ui| {
             let codecs = qt_codecs();
             let names: Vec<Choice<'_>> = codecs.iter().map(|&(_, n)| Choice::Item(tr(n))).collect();
             let mut i = codecs.iter().position(|(f, _)| f == format).unwrap_or(0);
             if dialog::dropdown(ui, "qt-codec", &mut i, &names, 300.0).changed() {
+                let prev = *format;
                 *format = codecs[i].0;
+                if prev.is_hap() != format.is_hap() {
+                    *compression = None;
+                }
             }
         });
     });
+    if format.is_hap() {
+        ui.add_space(12.0);
+        dialog::group_box(ui, GroupTitle::Text(tr("HAP Settings")), |ui| {
+            dialog::enabled_ui(ui, false, |ui| {
+                option_row(ui, 90.0, tr("Performance:"), |ui| {
+                    dialog::fixed_dropdown(ui, "hap-perf", tr("GPU Compute"), 200.0);
+                });
+            });
+            ui.add_space(8.0);
+            let is_none = compression.as_deref() == Some("none");
+            let current_chunks: u8 = compression
+                .as_deref()
+                .and_then(|s| {
+                    s.strip_prefix("snappy-")
+                        .or_else(|| s.strip_prefix("snappy:"))
+                })
+                .and_then(|n| n.parse().ok())
+                .filter(|n: &u8| (1..=64).contains(n))
+                .unwrap_or(16);
+            let mut comp_idx = usize::from(is_none);
+            option_row(ui, 90.0, tr("Compression:"), |ui| {
+                let choices = [Choice::Item(tr("Snappy")), Choice::Item(tr("None"))];
+                if dialog::dropdown(ui, "hap-compression", &mut comp_idx, &choices, 200.0).changed()
+                {
+                    *compression = if comp_idx == 1 {
+                        Some("none".to_owned())
+                    } else if current_chunks == 16 {
+                        None
+                    } else {
+                        Some(format!("snappy-{current_chunks}"))
+                    };
+                }
+            });
+            ui.add_space(8.0);
+            let chunk_values: [u8; 4] = [1, 4, 8, 16];
+            let mut chunk_idx = chunk_values
+                .iter()
+                .position(|&v| v == current_chunks)
+                .unwrap_or(3);
+            dialog::enabled_ui(ui, comp_idx == 0, |ui| {
+                option_row(ui, 90.0, tr("Chunks:"), |ui| {
+                    let choices = ["1", "4", "8", "16"].map(Choice::Item);
+                    if dialog::dropdown(ui, "hap-chunks", &mut chunk_idx, &choices, 200.0).changed()
+                    {
+                        let chosen = chunk_values[chunk_idx];
+                        *compression = if chosen == 16 {
+                            None
+                        } else {
+                            Some(format!("snappy-{chosen}"))
+                        };
+                    }
+                });
+            });
+        });
+    }
     ui.add_space(12.0);
     fixed_group(ui, tr("Basic Video Settings"), |ui| {
         option_row(ui, 90.0, tr("Quality:"), |ui| {
@@ -2023,9 +2093,9 @@ fn fixed_group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
 fn quicktime_audio(ui: &mut Ui, format: &ExportFormat, pcm: &mut bool) {
     dialog::group_box(ui, GroupTitle::Text(tr("Basic Audio Settings")), |ui| {
         option_row(ui, 70.0, tr("Audio Codec:"), |ui| {
-            // Animation movies are written by BAE: uncompressed sound only.
+            // Animation and HAP movies are written by BAE: uncompressed sound only.
             // AAC is BAE's (AE's QuickTime writes uncompressed sound).
-            let aac = *format != ExportFormat::QuickTimeAnimation;
+            let aac = *format != ExportFormat::QuickTimeAnimation && !format.is_hap();
             let choices = [
                 Choice::Item(tr("Uncompressed")),
                 if aac {
@@ -2220,6 +2290,10 @@ pub(crate) const STRINGS: &[&str] = &[
     "Uncompressed",
     "Uncompressed, 48000 Hz, Stereo, 24 bit",
     "Video Codec",
+    "HAP Settings",
+    "Snappy",
+    "Chunks:",
+    "GPU Compute",
 ];
 
 #[cfg(test)]

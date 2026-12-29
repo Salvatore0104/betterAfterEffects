@@ -135,6 +135,11 @@ impl Encoder for MovieFile {
         self.told(result)
     }
 
+    fn push_compressed_frame(&mut self, bytes: Vec<u8>) -> Result<bool, MediaError> {
+        let result = self.inner.push_compressed_frame(bytes);
+        self.told(result)
+    }
+
     fn push_audio(&mut self, audio: &AudioBuffer) -> Result<(), MediaError> {
         let result = self.inner.push_audio(audio);
         self.told(result)

@@ -66,6 +66,77 @@ impl ProResProfile {
     }
 }
 
+/// Vidvox HAP codec profiles (QuickTime `.mov` with GPU-ready compressed textures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HapProfile {
+    /// HAP (`Hap1`): DXT1 / BC1 RGB, 8 bytes per 4×4 block, no alpha.
+    Hap,
+    /// HAP Alpha (`Hap5`): DXT5 / BC3 RGBA, 16 bytes per 4×4 block.
+    HapAlpha,
+    /// HAP Q (`HapY`): Scaled YCoCg-DXT5 RGB, 16 bytes per 4×4 block, no alpha.
+    HapQ,
+    /// HAP Q Alpha (`HapM`): Scaled YCoCg-DXT5 + BC4 Alpha, 24 bytes per 4×4 block.
+    HapQAlpha,
+}
+
+impl HapProfile {
+    /// QuickTime sample description FourCC.
+    pub fn fourcc(self) -> &'static [u8; 4] {
+        match self {
+            Self::Hap => b"Hap1",
+            Self::HapAlpha => b"Hap5",
+            Self::HapQ => b"HapY",
+            Self::HapQAlpha => b"HapM",
+        }
+    }
+
+    /// QuickTime compressor name.
+    pub fn compressor_name(self) -> &'static str {
+        match self {
+            Self::Hap => "Hap",
+            Self::HapAlpha => "Hap Alpha",
+            Self::HapQ => "Hap Q",
+            Self::HapQAlpha => "Hap Q Alpha",
+        }
+    }
+
+    /// Whether the profile carries an alpha channel.
+    pub fn supports_alpha(self) -> bool {
+        matches!(self, Self::HapAlpha | Self::HapQAlpha)
+    }
+
+    /// Raw compressed bytes per 4×4 texel block (sum of all texture planes).
+    pub fn bytes_per_block(self) -> usize {
+        match self {
+            Self::Hap => 8,
+            Self::HapAlpha | Self::HapQ => 16,
+            Self::HapQAlpha => 24,
+        }
+    }
+
+    /// Total raw compressed block bytes for a `width × height` frame.
+    pub fn compressed_frame_bytes(self, width: u32, height: u32) -> usize {
+        let bx = width.div_ceil(4) as usize;
+        let by = height.div_ceil(4) as usize;
+        bx * by * self.bytes_per_block()
+    }
+}
+
+/// Second-stage lossless compression applied to HAP texture blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HapCompression {
+    /// Store raw GPU texture blocks without second-stage compression.
+    None,
+    /// Chunked Snappy compression (1..=64 chunks for parallel decoding).
+    Snappy { chunks: u8 },
+}
+
+impl Default for HapCompression {
+    fn default() -> Self {
+        Self::Snappy { chunks: 16 }
+    }
+}
+
 /// OpenEXR compression.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExrCompression {
@@ -141,6 +212,11 @@ pub enum VideoCodec {
     /// PCM (AE's "Lossless" output modules). Written by
     /// [`crate::mov_animation`] on every platform.
     Animation,
+    /// Vidvox HAP (`Hap1`, `Hap5`, `HapY`, `HapM`) in a QuickTime movie:
+    /// GPU-friendly block-compressed textures (DXT1 / DXT5 / YCoCg-DXT5 / BC4)
+    /// with optional chunked Snappy compression. Written by [`crate::mov_hap`]
+    /// on every platform.
+    Hap(HapProfile),
     /// OpenEXR image sequence (half or float).
     Exr(ExrCompression),
     /// TIFF image sequence (8 or 16 bit, or 32-bit float).
@@ -171,6 +247,7 @@ impl VideoCodec {
             Self::Hevc => cfg!(target_vendor = "apple"),
             Self::Png | Self::Animation | Self::Exr(_) | Self::Tiff(_) => true,
             Self::ProRes(profile) => profile.supports_alpha(),
+            Self::Hap(profile) => profile.supports_alpha(),
         }
     }
 }
@@ -277,6 +354,9 @@ pub struct EncodeSettings {
     /// PNG compression effort (PNG only).
     #[serde(default)]
     pub png_compression: PngCompression,
+    /// HAP second-stage compression (HAP only).
+    #[serde(default)]
+    pub hap_compression: HapCompression,
     /// Worker threads compressing and writing image-sequence files; `None` =
     /// one per logical core (capped so queued frames stay within
     /// [`SEQUENCE_QUEUE_BYTES`]). Not written to the output.
@@ -316,9 +396,11 @@ impl EncodeSettings {
     ) -> Self {
         let color = match codec {
             VideoCodec::Exr(_) => ColorInfo::linear_bt709(),
-            VideoCodec::Png | VideoCodec::Animation | VideoCodec::Tiff(_) | VideoCodec::Jpeg(_) => {
-                ColorInfo::srgb()
-            }
+            VideoCodec::Png
+            | VideoCodec::Animation
+            | VideoCodec::Hap(_)
+            | VideoCodec::Tiff(_)
+            | VideoCodec::Jpeg(_) => ColorInfo::srgb(),
             // Same tags as AE's H.264 / QuickTime output (checked against AE
             // 2026 renders): BT.709 for HD and larger, SMPTE-C primaries with
             // the BT.601 matrix below 720 lines; BT.709 transfer either way.
@@ -356,6 +438,7 @@ impl EncodeSettings {
             frames: None,
             audio: None,
             png_compression: PngCompression::default(),
+            hap_compression: HapCompression::default(),
             threads: None,
             hardware_prores: false,
         }
@@ -390,7 +473,7 @@ impl EncodeSettings {
         let depth_ok = match self.codec {
             VideoCodec::Png => matches!(self.bit_depth, 8 | 16),
             VideoCodec::Tiff(_) => matches!(self.bit_depth, 8 | 16 | 32),
-            VideoCodec::Animation | VideoCodec::Jpeg(_) => self.bit_depth == 8,
+            VideoCodec::Animation | VideoCodec::Hap(_) | VideoCodec::Jpeg(_) => self.bit_depth == 8,
             VideoCodec::Exr(_) => matches!(self.bit_depth, 16 | 32),
             VideoCodec::Hevc => matches!(self.bit_depth, 8 | 10),
             // The H.264 encoders write 8 bits whatever is asked.
@@ -414,6 +497,24 @@ impl EncodeSettings {
                     || !(1..=2).contains(&audio.channels))
             {
                 return bad("Animation movies carry mono or stereo PCM sound".into());
+            }
+            return Ok(());
+        }
+        if matches!(self.codec, VideoCodec::Hap(_)) {
+            if !mov {
+                return bad("HAP movies are QuickTime (.mov) files".into());
+            }
+            if let HapCompression::Snappy { chunks } = self.hap_compression
+                && !(1..=64).contains(&chunks)
+            {
+                return bad(format!("HAP Snappy chunks must be 1..=64, got {chunks}"));
+            }
+            if let Some(audio) = &self.audio
+                && (crate::pcm::Pcm::from_codec(&audio.codec).is_none()
+                    || !PCM_SAMPLE_RATES.contains(&audio.sample_rate)
+                    || !(1..=2).contains(&audio.channels))
+            {
+                return bad("HAP movies carry mono or stereo PCM sound".into());
             }
             return Ok(());
         }
@@ -517,6 +618,13 @@ pub trait Encoder: Send {
         _stride: usize,
         _bytes: &[u8],
     ) -> Result<bool, MediaError> {
+        Ok(false)
+    }
+
+    /// Consume pre-compressed GPU texture blocks (for example DXT1/DXT5/YCoCg-DXT5/BC4
+    /// blocks for HAP). Returns `Ok(true)` if consumed, or `Ok(false)` to fall back to
+    /// uncompressed CPU pixels.
+    fn push_compressed_frame(&mut self, _bytes: Vec<u8>) -> Result<bool, MediaError> {
         Ok(false)
     }
 
