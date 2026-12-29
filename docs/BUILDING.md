@@ -68,6 +68,26 @@ cargo xtask bench                        # 性能基准入口（criterion）
 - debug 构建里所有第三方依赖按 `opt-level = 2` 优化（根 `Cargo.toml` 的 `[profile.dev.package."*"]`），工作区自己的 crate 不优化、带行号信息。第一次构建慢一些，但 wgpu / egui / vello 在 debug 下也够流畅，日常开发用 debug 构建即可。
 - release 构建用 fat LTO、`codegen-units = 1` 并去掉符号，构建时间较长，主要给 `cargo xtask size` / `dist` 和性能测试用。
 
+## 开发约定
+
+以下为日常开发必须遵守的核心约定，完整规则见 [AGENTS.md](../AGENTS.md) 与 [技术架构](ARCHITECTURE.md)：
+
+- **命令与分层隔离**：所有对工程数据的修改都必须通过 `bae-model` 的 Command，不要在界面或其他 crate 里直接修改状态。命令只能定义在不依赖界面和 GPU 的 crate 里，界面 crate 只调用命令；`bae-model`、`bae-anim`、`bae-sync` 及各领域命令 crate 不得依赖 GPU、窗口或平台 API。
+- **语言与国际化**：代码、标识符、代码注释使用英文；面向用户的文档使用中文。界面文字走 `bae-i18n`，中英文都要提供，中文术语统一参考 [术语表](glossary.md)。
+- **依赖、体积与合规**：
+  - 新增依赖前先确认是否已有同类库；不得打包 Chromium/CEF、Node.js、Qt、静态链接的 FFmpeg、OpenColorIO、OpenUSD 等大型运行时（CEP 扩展面板仅复用系统 WebView，不打包）。
+  - 涉及依赖变更时运行 `cargo xtask size`，在 PR 中写明 release 体积变化（单个 PR 增幅超过 0.3 MiB 时需说明理由和已做的去浪费措施）。
+  - 不复制 Adobe 的图标、图片、示例工程、SDK 代码或头文件（唯一例外是 Apache-2.0 开源的 Spectrum 1 图标，仅通过 `tools/icons/fetch_spectrum.py` 获取）。
+  - 不提交大于 1 MB 的二进制文件，测试素材尽量用脚本生成。
+- **分支、提交与测试**：
+  - 提交信息格式：`<领域>: <做了什么>`（例如 `render: add track matte pass`）；提交时显式写出文件名，不使用 `git add -A`。
+  - 首次克隆需安装推送前隐私与体积检查钩子：
+    ```sh
+    cp tools/git/pre-push tools/git/prepush-check.sh "$(git rev-parse --git-common-dir)/hooks/"
+    ```
+  - 提交前运行 `cargo fmt`、改到的 crate 的 `cargo clippy -p <crate> --all-targets -- -D warnings`，以及对应功能的定向测试（`cargo test -p <crate> --test <文件>` 或 `cargo test -p <crate> <名字>`）。平时不跑全量测试，全量测试只在阶段节点安排。
+  - 多个 Git worktree 不要共用同一个编译目录：每个工作树使用各自的 `target/`，或在仓库外的 cargo 配置中设置 `build.build-dir = "{workspace-root}/target"`。
+
 ## 相关文档
 
 - [依赖版本规范](spec/dependencies.md)：每个依赖为什么是这个版本、开了哪些 feature、怎么升级，以及「只有一个 wgpu」的约束。
